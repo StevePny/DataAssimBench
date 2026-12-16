@@ -21,12 +21,14 @@ The returned trajectory is the window forced with the fitted ``eta`` when
 ``eta_k = x_{k+1} - M(x_k)`` from it get the analysed forcing. Without
 ``Q_half`` the class falls back to :class:`Var4DBackpropMF` (strong constraint).
 """
+import functools
+
 import jax
 import jax.numpy as jnp
 import optax
 
 from dabench.dacycler._per_time_h import r_inv_diagonal
-from dabench.dacycler._var4d_backprop_mf import OPTIMIZERS, Var4DBackpropMF, backtrack, lanczos_eigs, lm_inverse
+from dabench.dacycler._var4d_backprop_mf import OPTIMIZERS, Var4DBackpropMF, backtrack, lanczos_eigs, lm_inverse, stop_if_nonfinite
 from dabench.dacycler._var4d_operator_wc import Var4DOperatorWC
 from dabench.dacycler._var4d_weak_utils import expand_eta, forced_rollout, model_rollout, n_eta
 
@@ -134,15 +136,18 @@ class Var4DBackpropMFWC(Var4DOperatorWC):
         opt = OPTIMIZERS[self.optimizer](sched)
         state = opt.init(z)
 
-        def step(carry, _):
+        def step(carry, k):
             z, state = carry
             J, g = jax.value_and_grad(cost)(z)
+            jax.debug.callback(functools.partial(stop_if_nonfinite, tag="backprop-mf-wc"), J, k, ordered=True)
+            if self.verbose:
+                jax.debug.print("[backprop-mf-wc] step {k}: cost {j:.6e}", k=k, j=J, ordered=True)
             upd, state = opt.update(P(g), state)
             if self.line_search:
                 return (backtrack(cost, z, upd, J, g, self.line_search), state), J
             return (optax.apply_updates(z, upd), state), J
 
-        (z, _), Js = jax.lax.scan(step, (z, state), None, length=self.num_iters)
+        (z, _), Js = jax.lax.scan(step, (z, state), jnp.arange(self.num_iters))
         v, chi = split(z)
         x_a = x_b0 + apply_B_half(v)
         if self.verbose:

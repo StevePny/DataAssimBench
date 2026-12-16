@@ -112,3 +112,13 @@ def test_obs_preconditioner_reaches_the_incremental_minimum():
     a_iwc, _, _ = _run(dab.dacycler.Var4DOperatorWC, Q_half=0.02, eta_mode='constant', n_outer_loops=8, n_inner_loops=200, inner_tol=1e-14)
     a_wc, _, _ = _run(dab.dacycler.Var4DBackpropMFWC, Q_half=0.02, eta_mode='constant', num_iters=400, learning_rate=1.0, lr_decay=1.0, n_lanczos=2 * N, line_search=8, precond="obs")
     assert np.all(np.isfinite(a_wc)) and np.abs(a_wc[0, 0] - a_iwc[0, 0]).max() < 1e-3
+
+
+def test_nonfinite_cost_stops_at_once():
+    """A non-finite cost at an accepted point (the model blew up) stops the run with FloatingPointError instead of carrying NaN to the analysis;
+    with the line search the same rate never accepts the bad step."""
+    import pytest
+    with pytest.raises(Exception, match="non-finite cost"):
+        _run(dab.dacycler.Var4DBackpropMF, num_iters=20, learning_rate=1e200, lr_decay=1.0, n_lanczos=0)
+    a, _, _ = _run(dab.dacycler.Var4DBackpropMF, num_iters=20, learning_rate=1e200, lr_decay=1.0, n_lanczos=0, line_search=4)
+    assert np.all(np.isfinite(a))

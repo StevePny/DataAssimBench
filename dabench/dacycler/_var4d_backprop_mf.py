@@ -35,7 +35,10 @@ and the compiled-window path.
 """
 from typing import Callable
 
+import functools
+
 import jax
+import numpy as np
 import jax.numpy as jnp
 import optax
 
@@ -96,7 +99,19 @@ def backtrack(cost: Callable, x: jax.Array, upd: jax.Array, J: jax.Array,
 
     t0 = jnp.asarray(1.0, x.dtype)
     t, _, good = jax.lax.while_loop(cond, body, (t0, 0, ok(t0)))
-    return x + jnp.where(good, t, 0.0) * upd
+    return jnp.where(good, x + t * upd, x)  # not x + 0 * upd: an infinite update would give 0 * inf = NaN
+
+
+def stop_if_nonfinite(J, k, tag):
+    """Host check of the cost at an accepted point (optimizer step ``k``): a
+    non-finite cost stops the run at once (a NaN would otherwise poison every
+    later step and the analysis). Trial costs inside the line search may be
+    non-finite; they are rejected there and never reach this check."""
+    if not np.isfinite(float(J)):
+        raise FloatingPointError(
+            f"[{tag}] non-finite cost {float(J)} at optimizer step {int(k)} "
+            "(the model blew up at the current control: lower the learning "
+            "rate or use line_search)")
 
 
 def lm_inverse(lam: jax.Array, U: jax.Array) -> Callable:
@@ -215,15 +230,18 @@ class Var4DBackpropMF(Var4DOperator):
         opt = OPTIMIZERS[self.optimizer](sched)
         state = opt.init(v)
 
-        def step(carry, _):
+        def step(carry, k):
             v, state = carry
             J, g = jax.value_and_grad(cost)(v)
+            jax.debug.callback(functools.partial(stop_if_nonfinite, tag="backprop-mf"), J, k, ordered=True)
+            if self.verbose:
+                jax.debug.print("[backprop-mf] step {k}: cost {j:.6e}", k=k, j=J, ordered=True)
             upd, state = opt.update(P(g), state)
             if self.line_search:
                 return (backtrack(cost, v, upd, J, g, self.line_search), state), J
             return (optax.apply_updates(v, upd), state), J
 
-        (v, _), Js = jax.lax.scan(step, (v, state), None, length=self.num_iters)
+        (v, _), Js = jax.lax.scan(step, (v, state), jnp.arange(self.num_iters))
         x_a = x_b0 + apply_B_half(v)
         if self.verbose:
             jax.debug.print("[backprop-mf] cost {j0:.6e} -> {j1:.6e} in {n} steps; Ritz values {lo:.3g}..{hi:.3g}",
