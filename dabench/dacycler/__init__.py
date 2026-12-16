@@ -20,6 +20,7 @@ from ._var4d_operator_wc import Var4DOperatorWC
 from ._var4d_backprop_wc import Var4DBackpropWC
 from ._var4d_backprop_mf import Var4DBackpropMF
 from ._var4d_backprop_mf_wc import Var4DBackpropMFWC
+from ._var4d_gn_subspace import Var4DGaussNewtonSubspace
 from ._var4d_weak_utils import build_Q_half, quadratic_cost_wc
 from ._var4d_operator_utils import (
     BFactors,
@@ -62,6 +63,7 @@ __all__ = [
     'Var4DBackpropWC',
     'Var4DBackpropMF',
     'Var4DBackpropMFWC',
+    'Var4DGaussNewtonSubspace',
     'build_Q_half',
     'quadratic_cost_wc',
     'BFactors',

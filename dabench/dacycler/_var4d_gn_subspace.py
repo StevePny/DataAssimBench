@@ -1,0 +1,142 @@
+"""Gauss-Newton (Levenberg-Marquardt) 4D-Var on a small control subspace, with the exact Jacobian by batched forward-mode differentiation.
+
+For parameter calibration with the model state frozen (``B^(1/2)`` zero on the first ``n_frozen`` entries of the control, as in a stage that tunes only the
+model's parameters), the control is the last ``m = system_dim - n_frozen`` entries of ``v`` (tens to a few hundred numbers). Then the whole Gauss-Newton
+Hessian is cheap to form exactly: the Jacobian ``J = dG/dtheta`` of the observation-space image ``G(theta) = H(M(x_b + B^(1/2) theta))`` is built one
+column per control direction by ``jax.jvp``, ``jac_chunk`` columns at a time under ``jax.vmap`` (on a GPU a single window step is launch-latency bound,
+so the lanes of a chunk cost little more than one forward run), and each iteration solves the ``m x m`` system
+
+    (I + J^T W J + lam diag(I + J^T W J)) d = -(theta + J^T W r),    r = G(theta) - y,
+
+accepting the step if the nonlinear cost decreases (``lam`` divided by ``lm_down``), otherwise rejecting it (``lam`` times ``lm_up``). The observations are
+applied inside the time scan, so no trajectory is stored by the Jacobian or the cost. A non-finite cost at the current point stops the run at once.
+
+Compared with :class:`Var4DBackpropMF` (first-order steps, many of them) this converges in a few iterations when ``m`` is small; it is not meant for a
+full-state control (``m`` columns of forward runs).
+"""
+import functools
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from dabench.dacycler._per_time_h import r_inv_diagonal
+from dabench.dacycler._var4d_backprop_mf import stop_if_nonfinite
+from dabench.dacycler._var4d_operator import Var4DOperator
+from dabench.dacycler._var4d_weak_utils import model_rollout
+
+
+class Var4DGaussNewtonSubspace(Var4DOperator):
+    """Levenberg-Marquardt 4D-Var on the control entries after ``n_frozen`` (see the module docstring).
+
+    Args:
+        n_frozen: Leading control entries held at the background (their ``B^(1/2)`` columns are zero, e.g. the model state in a parameter
+            calibration); the control is ``v[n_frozen:]``.
+        num_iters: Levenberg-Marquardt iterations (each: one Jacobian, one solve, one trial cost).
+        lm_lambda0: Starting damping ``lam`` (relative to ``diag(A)``).
+        lm_up, lm_down: Damping factors after a rejected / accepted step.
+        jac_chunk: Jacobian columns per vectorised forward-mode pass (memory: ``jac_chunk`` tangent copies of one step's working set).
+        **kwargs: As :class:`Var4DOperator` (``B_half_op`` etc.; ``n_outer_loops`` / ``n_inner_loops`` are not used).
+    """
+
+    def __init__(self, *args, n_frozen: int, num_iters: int = 6, lm_lambda0: float = 1e-2, lm_up: float = 10.0,
+                 lm_down: float = 3.0, jac_chunk: int = 16, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.n_frozen = int(n_frozen)
+        self.num_iters = int(num_iters)
+        self.lm_lambda0 = float(lm_lambda0)
+        self.lm_up = float(lm_up)
+        self.lm_down = float(lm_down)
+        self.jac_chunk = int(jac_chunk)
+        if self.n_frozen < 0 or self.n_frozen >= int(self.system_dim):
+            raise ValueError(f"n_frozen={n_frozen} must be in [0, system_dim={self.system_dim})")
+
+    def _window_inputs(self, x_b0, obs_vals, obs_loc_indices, obs_loc_mask,
+                       obs_time_mask, obs_times, obs_error_sd, cur_time, u,
+                       o):
+        S = int(self.steps_per_window)
+        times = cur_time + jnp.arange(S - 1) * self.delta_t
+        owi = jnp.argmin(jnp.abs(obs_times[:, None]
+                                 - (cur_time + self._model_timesteps)[None]),
+                         axis=1)
+        Hs = self._resolve_Hs_inputs(obs_vals, obs_loc_indices,
+                                     obs_loc_mask, o)
+        R_inv = r_inv_diagonal(self.R, obs_vals.shape[-1], obs_error_sd)
+        F = self._model_step_inputs()
+        u0 = jax.tree_util.tree_map(lambda a: a[0], u)
+        n_obs = obs_vals.shape[0]
+        valid = (jnp.asarray(obs_time_mask)[:, None]
+                 & jnp.isfinite(obs_vals)
+                 & (jnp.broadcast_to(R_inv, obs_vals.shape) > 0))
+        y = jnp.where(valid, obs_vals, 0.0)
+        w = jnp.where(valid, jnp.broadcast_to(R_inv, obs_vals.shape), 0.0)
+        # the observation time of each window step (-1: none); one observation time per step at most
+        step_obs = jnp.full(S, -1, dtype=jnp.int32).at[owi].set(jnp.arange(n_obs, dtype=jnp.int32))
+
+        tlm_op = self._tlm_op_inputs(x_b0)
+        apply_B_half = self._ensure_B_half(
+                x_b0, lambda x, dx: tlm_op(x, dx, times[0], u0), 0)
+        nf, D = self.n_frozen, x_b0.shape[0]
+        m = D - nf
+        obs_dim = obs_vals.shape[-1]
+
+        def h_at(k, x):  # the observation of step k (zeros if none)
+            i = step_obs[k]
+            return jnp.where(i >= 0, Hs[jnp.maximum(i, 0)] @ x, jnp.zeros(obs_dim, x.dtype))
+
+        def G(theta):  # (n_obs, obs_dim) model image of the observations, nonlinear; no stored trajectory
+            x0 = x_b0 + apply_B_half(jnp.concatenate([jnp.zeros(nf, theta.dtype), theta]))
+            out0 = jnp.zeros((n_obs, obs_dim), x0.dtype)
+            out0 = jnp.where((step_obs[0] >= 0), out0.at[jnp.maximum(step_obs[0], 0)].set(h_at(0, x0)), out0)
+
+            def body(carry, inp):
+                x, out = carry
+                k, t_k, u_k = inp
+                xn = F(x, t_k, u_k)
+                i = step_obs[k + 1]
+                out = jnp.where(i >= 0, out.at[jnp.maximum(i, 0)].set(Hs[jnp.maximum(i, 0)] @ xn), out)
+                return (xn, out), None
+
+            (_, out), _ = jax.lax.scan(body, (x0, out0), (jnp.arange(S - 1), times, u))
+            return out
+
+        def cost_and_r(theta):
+            r = jnp.where(valid, G(theta) - y, 0.0)
+            return 0.5 * jnp.sum(theta * theta) + 0.5 * jnp.sum(w * r * r), r
+
+        n_ch = -(-m // self.jac_chunk)
+        cols = jnp.arange(n_ch * self.jac_chunk).reshape(n_ch, self.jac_chunk)
+
+        def jacobian(theta):  # (m, n_obs * obs_dim): row c = dG/dtheta_c, chunks of jac_chunk columns under vmap
+            def chunk(cs):
+                T = jax.vmap(lambda c: jnp.zeros(m, theta.dtype).at[jnp.minimum(c, m - 1)].set(jnp.where(c < m, 1.0, 0.0)))(cs)
+                return jax.vmap(lambda t: jax.jvp(G, (theta,), (t,))[1].reshape(-1))(T)
+            Jc = jax.lax.map(chunk, cols)
+            return Jc.reshape(n_ch * self.jac_chunk, -1)[:m]
+
+        wf = w.reshape(-1)
+
+        def lm_iter(carry, k):
+            theta, lam, J0, r0 = carry
+            jax.debug.callback(functools.partial(stop_if_nonfinite, tag="gn-subspace"), J0, k, ordered=True)
+            Jm = jacobian(theta)                                   # (m, n)
+            A = jnp.eye(m, dtype=theta.dtype) + (Jm * wf[None]) @ Jm.T
+            b = -(theta + Jm @ (wf * r0.reshape(-1)))
+            d = jnp.linalg.solve(A + lam * jnp.diag(jnp.diag(A)), b)
+            J1, r1 = cost_and_r(theta + d)
+            ok = jnp.isfinite(J1) & (J1 < J0)
+            if self.verbose:
+                jax.debug.print("[gn-subspace] iter {k}: cost {j0:.6e} -> trial {j1:.6e} ({a}), lambda {l:.2e}, |step| {s:.3e}",
+                                k=k, j0=J0, j1=J1, a=jnp.where(ok, 1, 0), l=lam, s=jnp.linalg.norm(d), ordered=True)
+            theta = jnp.where(ok, theta + d, theta)
+            lam = jnp.where(ok, lam / self.lm_down, lam * self.lm_up)
+            return (theta, lam, jnp.where(ok, J1, J0), jnp.where(ok, r1, r0)), J0
+
+        theta0 = jnp.zeros(m, x_b0.dtype)
+        J0, r0 = cost_and_r(theta0)
+        (theta, _, Jend, _), Js = jax.lax.scan(lm_iter, (theta0, jnp.asarray(self.lm_lambda0, x_b0.dtype), J0, r0), jnp.arange(self.num_iters))
+        jax.debug.callback(functools.partial(stop_if_nonfinite, tag="gn-subspace"), Jend, self.num_iters, ordered=True)
+        if self.verbose:
+            jax.debug.print("[gn-subspace] cost {j0:.6e} -> {j1:.6e} in {n} iterations ({m} controls)", j0=Js[0], j1=Jend, n=self.num_iters, m=m)
+        x_a = x_b0 + apply_B_half(jnp.concatenate([jnp.zeros(nf, theta.dtype), theta]))
+        return x_a, model_rollout(F, x_a, times, u)
