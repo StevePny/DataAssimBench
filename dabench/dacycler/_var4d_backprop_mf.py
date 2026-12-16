@@ -46,7 +46,7 @@ from dabench.dacycler._per_time_h import r_inv_diagonal
 from dabench.dacycler._var4d_operator import Var4DOperator
 from dabench.dacycler._var4d_weak_utils import model_rollout
 
-OPTIMIZERS = {"sgd": optax.sgd, "adam": optax.adam}
+OPTIMIZERS = {"sgd": optax.sgd, "adam": optax.adam, "lbfgs": None}  # lbfgs: optax.lbfgs with its zoom line search (strong Wolfe); learning rate / decay / backtracking not used
 
 
 def lanczos_eigs(matvec: Callable, q0: jax.Array, k: int):
@@ -157,7 +157,7 @@ class Var4DBackpropMF(Var4DOperator):
 
     def __init__(self, *args, num_iters: int = 10, learning_rate: float = 1.0,
                  lr_decay: float = 0.9, optimizer: str = "sgd",
-                 n_lanczos: int = 20, line_search: int = 0, precond: str = "gn", **kwargs):
+                 n_lanczos: int = 20, line_search: int = 0, precond: str = "gn", lbfgs_memory: int = 10, **kwargs):
         super().__init__(*args, **kwargs)
         if precond not in ("gn", "obs"):
             raise ValueError(f"precond {precond!r}: 'gn' or 'obs'")
@@ -170,6 +170,7 @@ class Var4DBackpropMF(Var4DOperator):
         self.optimizer = optimizer
         self.n_lanczos = int(n_lanczos)
         self.line_search = int(line_search)
+        self.lbfgs_memory = int(lbfgs_memory)  # optimizer "lbfgs": gradient pairs kept (line_search: the zoom search's maximum steps)
 
     def _window_inputs(self, x_b0, obs_vals, obs_loc_indices, obs_loc_mask,
                        obs_time_mask, obs_times, obs_error_sd, cur_time, u,
@@ -225,6 +226,26 @@ class Var4DBackpropMF(Var4DOperator):
         else:
             lam = jnp.zeros(0, x_b0.dtype)
             P = lambda g: g  # noqa: E731
+
+        if self.optimizer == "lbfgs":  # quasi-Newton for the deterministic window cost (16 Dec 2026): curvature from the last lbfgs_memory gradient pairs, zoom line search
+            opt = optax.lbfgs(memory_size=self.lbfgs_memory, linesearch=optax.scale_by_zoom_linesearch(max_linesearch_steps=max(self.line_search, 1)))
+            state = opt.init(v)
+            vg = optax.value_and_grad_from_state(cost)
+
+            def step_lbfgs(carry, k):
+                v, state = carry
+                J, g = vg(v, state=state)
+                jax.debug.callback(functools.partial(stop_if_nonfinite, tag="backprop-mf"), J, k, ordered=True)
+                if self.verbose:
+                    jax.debug.print("[backprop-mf] step {k}: cost {j:.6e} |grad| {gn:.3e}", k=k, j=J, gn=jnp.linalg.norm(g), ordered=True)
+                upd, state = opt.update(g, state, v, value=J, grad=g, value_fn=cost)
+                return (optax.apply_updates(v, upd), state), J
+
+            (v, _), Js = jax.lax.scan(step_lbfgs, (v, state), jnp.arange(self.num_iters))
+            x_a = x_b0 + apply_B_half(v)
+            if self.verbose:
+                jax.debug.print("[backprop-mf] cost {j0:.6e} -> {j1:.6e} in {n} L-BFGS steps", j0=Js[0], j1=cost(v), n=self.num_iters)
+            return x_a, model_rollout(F, x_a, times, u)
 
         sched = optax.exponential_decay(self.learning_rate, 1, self.lr_decay)
         opt = OPTIMIZERS[self.optimizer](sched)

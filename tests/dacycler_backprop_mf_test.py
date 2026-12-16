@@ -122,3 +122,14 @@ def test_nonfinite_cost_stops_at_once():
         _run(dab.dacycler.Var4DBackpropMF, num_iters=20, learning_rate=1e200, lr_decay=1.0, n_lanczos=0)
     a, _, _ = _run(dab.dacycler.Var4DBackpropMF, num_iters=20, learning_rate=1e200, lr_decay=1.0, n_lanczos=0, line_search=4)
     assert np.all(np.isfinite(a))
+
+
+def test_lbfgs_reaches_the_incremental_minimum():
+    """optimizer lbfgs (zoom line search): reaches the incremental minimum (the toy window's valley is long and flat: ~100 steps), and at an equal number of steps
+    (30) it is closer than adam."""
+    a_op, truth, xb = _run(dab.dacycler.Var4DOperator, n_outer_loops=8, n_inner_loops=100, inner_tol=1e-14)
+    a_lb, _, _ = _run(dab.dacycler.Var4DBackpropMF, num_iters=100, optimizer="lbfgs", n_lanczos=0, line_search=30, lbfgs_memory=10)
+    assert np.abs(a_lb[0, 0] - a_op[0, 0]).max() < 1e-3
+    a_l30, _, _ = _run(dab.dacycler.Var4DBackpropMF, num_iters=30, optimizer="lbfgs", n_lanczos=0, line_search=20, lbfgs_memory=10)
+    a_ad, _, _ = _run(dab.dacycler.Var4DBackpropMF, num_iters=30, learning_rate=0.1, lr_decay=1.0, optimizer="adam", n_lanczos=0)
+    assert np.abs(a_l30[0, 0] - a_op[0, 0]).max() < np.abs(a_ad[0, 0] - a_op[0, 0]).max()
