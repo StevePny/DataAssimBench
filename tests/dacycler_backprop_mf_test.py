@@ -133,3 +133,10 @@ def test_lbfgs_reaches_the_incremental_minimum():
     a_l30, _, _ = _run(dab.dacycler.Var4DBackpropMF, num_iters=30, optimizer="lbfgs", n_lanczos=0, line_search=20, lbfgs_memory=10)
     a_ad, _, _ = _run(dab.dacycler.Var4DBackpropMF, num_iters=30, learning_rate=0.1, lr_decay=1.0, optimizer="adam", n_lanczos=0)
     assert np.abs(a_l30[0, 0] - a_op[0, 0]).max() < np.abs(a_ad[0, 0] - a_op[0, 0]).max()
+
+
+def test_lbfgs_backtracking_line_search():
+    """lbfgs with the backtracking (Armijo) line search also reaches the incremental minimum."""
+    a_op, _, _ = _run(dab.dacycler.Var4DOperator, n_outer_loops=8, n_inner_loops=100, inner_tol=1e-14)
+    a_bt, _, _ = _run(dab.dacycler.Var4DBackpropMF, num_iters=150, optimizer="lbfgs", n_lanczos=0, line_search=20, lbfgs_memory=10, lbfgs_linesearch="backtracking")
+    assert np.abs(a_bt[0, 0] - a_op[0, 0]).max() < 1e-3

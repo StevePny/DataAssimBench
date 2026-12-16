@@ -157,7 +157,7 @@ class Var4DBackpropMF(Var4DOperator):
 
     def __init__(self, *args, num_iters: int = 10, learning_rate: float = 1.0,
                  lr_decay: float = 0.9, optimizer: str = "sgd",
-                 n_lanczos: int = 20, line_search: int = 0, precond: str = "gn", lbfgs_memory: int = 10, **kwargs):
+                 n_lanczos: int = 20, line_search: int = 0, precond: str = "gn", lbfgs_memory: int = 10, lbfgs_linesearch: str = "zoom", **kwargs):
         super().__init__(*args, **kwargs)
         if precond not in ("gn", "obs"):
             raise ValueError(f"precond {precond!r}: 'gn' or 'obs'")
@@ -170,7 +170,10 @@ class Var4DBackpropMF(Var4DOperator):
         self.optimizer = optimizer
         self.n_lanczos = int(n_lanczos)
         self.line_search = int(line_search)
-        self.lbfgs_memory = int(lbfgs_memory)  # optimizer "lbfgs": gradient pairs kept (line_search: the zoom search's maximum steps)
+        self.lbfgs_memory = int(lbfgs_memory)
+        if lbfgs_linesearch not in ("zoom", "backtracking"):
+            raise ValueError(f"lbfgs_linesearch {lbfgs_linesearch!r}: zoom | backtracking")
+        self.lbfgs_linesearch = lbfgs_linesearch  # 16 Dec 2026: the GS 1/20 window cost stalled the zoom search (strong Wolfe) after 5 steps  # optimizer "lbfgs": gradient pairs kept (line_search: the zoom search's maximum steps)
 
     def _window_inputs(self, x_b0, obs_vals, obs_loc_indices, obs_loc_mask,
                        obs_time_mask, obs_times, obs_error_sd, cur_time, u,
@@ -228,7 +231,9 @@ class Var4DBackpropMF(Var4DOperator):
             P = lambda g: g  # noqa: E731
 
         if self.optimizer == "lbfgs":  # quasi-Newton for the deterministic window cost (16 Dec 2026): curvature from the last lbfgs_memory gradient pairs, zoom line search
-            opt = optax.lbfgs(memory_size=self.lbfgs_memory, linesearch=optax.scale_by_zoom_linesearch(max_linesearch_steps=max(self.line_search, 1)))
+            ls_ = (optax.scale_by_backtracking_linesearch(max_backtracking_steps=max(self.line_search, 1), store_grad=True) if self.lbfgs_linesearch == "backtracking"
+                   else optax.scale_by_zoom_linesearch(max_linesearch_steps=max(self.line_search, 1)))  # backtracking (Armijo): tolerates a cost that is not smooth at small scales
+            opt = optax.lbfgs(memory_size=self.lbfgs_memory, linesearch=ls_)
             state = opt.init(v)
             vg = optax.value_and_grad_from_state(cost)
 
