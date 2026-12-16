@@ -57,3 +57,12 @@ def test_frozen_entries_keep_the_background():
 def test_nonfinite_cost_stops():
     with pytest.raises(Exception, match="non-finite cost"):
         _run(dab.dacycler.Var4DGaussNewtonSubspace, B_half=lambda v: SIG_B * v * jnp.nan, n_frozen=0, num_iters=2)
+
+
+def test_trust_region_and_rejection_reuse():
+    """max_step limits every step (the analysis still approaches the incremental minimum with enough iterations); a tiny radius moves less."""
+    a_op, truth, xb = _run(dab.dacycler.Var4DOperator, n_outer_loops=8, n_inner_loops=100, inner_tol=1e-14)
+    a_tr, _, _ = _run(dab.dacycler.Var4DGaussNewtonSubspace, n_frozen=0, num_iters=30, jac_chunk=6, max_step=1.0)
+    assert np.abs(a_tr[0, 0] - a_op[0, 0]).max() < 1e-3
+    a_small, _, _ = _run(dab.dacycler.Var4DGaussNewtonSubspace, n_frozen=0, num_iters=2, jac_chunk=6, max_step=1e-3)
+    assert np.abs(a_small[0, 0] - np.asarray(xb)).max() < 2 * 1e-3 * SIG_B + 1e-12

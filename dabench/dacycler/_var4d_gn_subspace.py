@@ -36,11 +36,13 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
         lm_lambda0: Starting damping ``lam`` (relative to ``diag(A)``).
         lm_up, lm_down: Damping factors after a rejected / accepted step.
         jac_chunk: Jacobian columns per vectorised forward-mode pass (memory: ``jac_chunk`` tangent copies of one step's working set).
+        max_step: Trust radius: the step's norm in control units (prior spreads) is scaled down to it (None: no limit). A rejected step reuses
+            the Jacobian and re-solves with more damping (one trial cost, no new Jacobian).
         **kwargs: As :class:`Var4DOperator` (``B_half_op`` etc.; ``n_outer_loops`` / ``n_inner_loops`` are not used).
     """
 
     def __init__(self, *args, n_frozen: int, num_iters: int = 6, lm_lambda0: float = 1e-2, lm_up: float = 10.0,
-                 lm_down: float = 3.0, jac_chunk: int = 16, **kwargs):
+                 lm_down: float = 3.0, jac_chunk: int = 16, max_step: float | None = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.n_frozen = int(n_frozen)
         self.num_iters = int(num_iters)
@@ -48,6 +50,7 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
         self.lm_up = float(lm_up)
         self.lm_down = float(lm_down)
         self.jac_chunk = int(jac_chunk)
+        self.max_step = None if max_step is None else float(max_step)  # trust region: the step's norm (control units, i.e. prior spreads) is scaled down to max_step
         if self.n_frozen < 0 or self.n_frozen >= int(self.system_dim):
             raise ValueError(f"n_frozen={n_frozen} must be in [0, system_dim={self.system_dim})")
 
@@ -117,24 +120,32 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
         wf = w.reshape(-1)
 
         def lm_iter(carry, k):
-            theta, lam, J0, r0 = carry
+            theta, lam, J0, r0, A, gb, fresh = carry
             jax.debug.callback(functools.partial(stop_if_nonfinite, tag="gn-subspace"), J0, k, ordered=True)
-            Jm = jacobian(theta)                                   # (m, n)
-            A = jnp.eye(m, dtype=theta.dtype) + (Jm * wf[None]) @ Jm.T
-            b = -(theta + Jm @ (wf * r0.reshape(-1)))
-            d = jnp.linalg.solve(A + lam * jnp.diag(jnp.diag(A)), b)
+
+            def new_system(_):  # the Jacobian only after an accepted step (or at the start): a rejected step re-solves the same system with more damping
+                Jm = jacobian(theta)                               # (m, n)
+                return jnp.eye(m, dtype=theta.dtype) + (Jm * wf[None]) @ Jm.T, -(theta + Jm @ (wf * r0.reshape(-1)))
+
+            A, gb = jax.lax.cond(fresh, new_system, lambda _: (A, gb), None)
+            d = jnp.linalg.solve(A + lam * jnp.diag(jnp.diag(A)), gb)
+            nd = jnp.linalg.norm(d)
+            if self.max_step is not None:
+                d = d * jnp.minimum(1.0, self.max_step / jnp.maximum(nd, 1e-30))
             J1, r1 = cost_and_r(theta + d)
             ok = jnp.isfinite(J1) & (J1 < J0)
             if self.verbose:
-                jax.debug.print("[gn-subspace] iter {k}: cost {j0:.6e} -> trial {j1:.6e} ({a}), lambda {l:.2e}, |step| {s:.3e}",
-                                k=k, j0=J0, j1=J1, a=jnp.where(ok, 1, 0), l=lam, s=jnp.linalg.norm(d), ordered=True)
+                jax.debug.print("[gn-subspace] iter {k}: cost {j0:.6e} -> trial {j1:.6e} ({a}), lambda {l:.2e}, |step| {s:.3e} (solve {n:.3e}), jacobian {f}",
+                                k=k, j0=J0, j1=J1, a=jnp.where(ok, 1, 0), l=lam, s=jnp.linalg.norm(d), n=nd, f=jnp.where(fresh, 1, 0), ordered=True)
             theta = jnp.where(ok, theta + d, theta)
             lam = jnp.where(ok, lam / self.lm_down, lam * self.lm_up)
-            return (theta, lam, jnp.where(ok, J1, J0), jnp.where(ok, r1, r0)), J0
+            return (theta, lam, jnp.where(ok, J1, J0), jnp.where(ok, r1, r0), A, gb, ok), J0
 
         theta0 = jnp.zeros(m, x_b0.dtype)
         J0, r0 = cost_and_r(theta0)
-        (theta, _, Jend, _), Js = jax.lax.scan(lm_iter, (theta0, jnp.asarray(self.lm_lambda0, x_b0.dtype), J0, r0), jnp.arange(self.num_iters))
+        A0, gb0 = jnp.zeros((m, m), x_b0.dtype), jnp.zeros(m, x_b0.dtype)
+        (theta, _, Jend, _, _, _, _), Js = jax.lax.scan(lm_iter, (theta0, jnp.asarray(self.lm_lambda0, x_b0.dtype), J0, r0, A0, gb0, jnp.asarray(True)),
+                                                         jnp.arange(self.num_iters))
         jax.debug.callback(functools.partial(stop_if_nonfinite, tag="gn-subspace"), Jend, self.num_iters, ordered=True)
         if self.verbose:
             jax.debug.print("[gn-subspace] cost {j0:.6e} -> {j1:.6e} in {n} iterations ({m} controls)", j0=Js[0], j1=Jend, n=self.num_iters, m=m)
