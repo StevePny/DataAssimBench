@@ -175,6 +175,25 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
                     jax.debug.print("[gn-subspace] check control " + str(c_) + ": largest |jvp| {mx:.3e} at observation time index {it} (time {tt}), row {ic}, global column {gc}",
                                     mx=jm_[i_t, i_c], it=i_t, tt=obs_times[i_t], ic=i_c, gc=col[i_t, i_c], ordered=True)
                     gcol = col[i_t, i_c]
+                    # step-by-step: the parameter tangent through the window next to a finite-difference twin (1e-2 spread), every 6 steps: the value at the bad column and the
+                    # largest tangent entry with its state index (OCML, 17 Dec 2026: find the step and the state component where the TLM leaves the nonlinear model)
+                    x0_ = x_b0 + apply_B_half(jnp.concatenate([jnp.zeros(nf, th.dtype), th]))
+                    d0_ = apply_B_half(jnp.concatenate([jnp.zeros(nf, th.dtype), jnp.zeros(m, th.dtype).at[c_].set(1.0)]))
+                    xe_ = x0_ + 1e-2 * d0_
+
+                    def stp(carry, inp):
+                        x, dx, xe = carry
+                        k, t_k, u_k = inp
+                        xn, dxn = jax.jvp(lambda z: F(z, t_k, u_k), (x,), (dx,))
+                        xen = F(xe, t_k, u_k)
+                        gc_ = jnp.minimum(gcol, x.shape[0] - 1)
+                        ia = jnp.argmax(jnp.abs(dxn))
+                        out = (dxn[gc_], (xen[gc_] - xn[gc_]) / 1e-2, jnp.abs(dxn[ia]), ia, jnp.max(jnp.abs(xen - xn)) / 1e-2)
+                        return (xn, dxn, xen), out
+                    _, (dcol, fcol, dmax, imax, fmax) = jax.lax.scan(stp, (x0_, d0_, xe_), (jnp.arange(S - 1), times, u))
+                    sel = jnp.arange(5, S - 1, 6)
+                    jax.debug.print("[gn-subspace] step check control " + str(c_) + " every 6 steps (column {gc}): tangent at column {a}; FD at column {b}; max |tangent| {c}; at state index {d}; max |FD| {e}",
+                                    gc=gcol, a=dcol[sel], b=fcol[sel], c=dmax[sel], d=imax[sel], e=fmax[sel], ordered=True)
                     hit = (col == gcol) & v2
                     jser = jnp.sum(jnp.where(hit, jd.reshape(n_obs, obs_dim), 0.0), axis=1)
                     fser = jnp.sum(jnp.where(hit, fd.reshape(n_obs, obs_dim), 0.0), axis=1)
