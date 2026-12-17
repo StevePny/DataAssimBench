@@ -165,6 +165,15 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
                     jd = jax.jvp(G, (th,), (jnp.zeros(m, th.dtype).at[c_].set(1.0),))[1].reshape(-1)  # the same column without vmap / chunking
                     jax.debug.print("[gn-subspace] check control " + str(c_) + ": RMS unbatched jvp {a:.4e} (vs the batched column above / below)",
                                     a=jnp.sqrt(jnp.sum(jnp.where(vm, jd ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1)), ordered=True)
+                    v2 = valid.reshape(n_obs, obs_dim)
+                    js_ = jnp.sqrt(jnp.sum(jnp.where(v2, jd.reshape(n_obs, obs_dim) ** 2, 0.0), axis=1) / jnp.maximum(jnp.sum(v2, axis=1), 1))
+                    fs_ = jnp.sqrt(jnp.sum(jnp.where(v2, fd.reshape(n_obs, obs_dim) ** 2, 0.0), axis=1) / jnp.maximum(jnp.sum(v2, axis=1), 1))
+                    jax.debug.print("[gn-subspace] check control " + str(c_) + " by observation time (step of the window, RMS jvp / RMS FD, active obs): steps {st}; jvp {j}; fd {f}; n {nn}",
+                                    st=obs_times[:min(n_obs, 24)], j=js_[:24], f=fs_[:24], nn=jnp.sum(v2, axis=1)[:24], ordered=True)
+                    jm_ = jnp.abs(jd.reshape(n_obs, obs_dim)) * v2
+                    i_t = jnp.argmax(jnp.max(jm_, axis=1)); i_c = jnp.argmax(jm_[i_t])
+                    jax.debug.print("[gn-subspace] check control " + str(c_) + ": largest |jvp| {mx:.3e} at observation time index {it} (time {tt}), row {ic}, global column {gc}",
+                                    mx=jm_[i_t, i_c], it=i_t, tt=obs_times[i_t], ic=i_c, gc=col[i_t, i_c], ordered=True)
                     jax.debug.print("[gn-subspace] check control " + str(c_) + ": RMS Jacobian column {a:.4e}, RMS finite difference (1e-2) {b:.4e}, RMS difference {d:.4e}, max |FD| {mx:.4e}",
                                     a=jnp.sqrt(jnp.sum(jnp.where(vm, Jm[c_] ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1)),
                                     b=jnp.sqrt(jnp.sum(jnp.where(vm, fd ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1)),
