@@ -162,6 +162,9 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
                 for c_ in range(min(m, 8)):
                     e_ = jnp.zeros(m, th.dtype).at[c_].set(1e-2)
                     fd = (G(th + e_).reshape(-1) - g0) / 1e-2
+                    jd = jax.jvp(G, (th,), (jnp.zeros(m, th.dtype).at[c_].set(1.0),))[1].reshape(-1)  # the same column without vmap / chunking
+                    jax.debug.print("[gn-subspace] check control " + str(c_) + ": RMS unbatched jvp {a:.4e} (vs the batched column above / below)",
+                                    a=jnp.sqrt(jnp.sum(jnp.where(vm, jd ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1)), ordered=True)
                     jax.debug.print("[gn-subspace] check control " + str(c_) + ": RMS Jacobian column {a:.4e}, RMS finite difference (1e-2) {b:.4e}, RMS difference {d:.4e}, max |FD| {mx:.4e}",
                                     a=jnp.sqrt(jnp.sum(jnp.where(vm, Jm[c_] ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1)),
                                     b=jnp.sqrt(jnp.sum(jnp.where(vm, fd ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1)),
