@@ -156,6 +156,17 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
             jax.debug.print("[gn-subspace] " + tag + ": Jb {jb:.6e}  Jo {jo:.6e}", jb=0.5 * jnp.sum(th * th), jo=0.5 * jnp.sum(w * r * r), ordered=True)
             Jm = jacobian(th)
             rf = r.reshape(-1)
+            if tag == "start":  # the Jacobian column against a finite difference of G itself (1e-2 spread): a mismatch is a JVP / path bug, not the model's TLM
+                g0 = G(th).reshape(-1)
+                vm = valid.reshape(-1)
+                for c_ in range(min(m, 8)):
+                    e_ = jnp.zeros(m, th.dtype).at[c_].set(1e-2)
+                    fd = (G(th + e_).reshape(-1) - g0) / 1e-2
+                    jax.debug.print("[gn-subspace] check control " + str(c_) + ": RMS Jacobian column {a:.4e}, RMS finite difference (1e-2) {b:.4e}, RMS difference {d:.4e}, max |FD| {mx:.4e}",
+                                    a=jnp.sqrt(jnp.sum(jnp.where(vm, Jm[c_] ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1)),
+                                    b=jnp.sqrt(jnp.sum(jnp.where(vm, fd ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1)),
+                                    d=jnp.sqrt(jnp.sum(jnp.where(vm, (fd - Jm[c_]) ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1)),
+                                    mx=jnp.max(jnp.where(vm, jnp.abs(fd), 0.0)), ordered=True)
             for (gname, _, _), gm in zip(groups, gmask):
                 ng = jnp.maximum(jnp.sum(gm), 1)
                 sig = jnp.sqrt(jnp.sum(jnp.where(gm, 1.0 / jnp.maximum(wf, 1e-30), 0.0)) / ng)
