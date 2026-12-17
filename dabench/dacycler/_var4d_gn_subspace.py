@@ -174,6 +174,12 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
                     i_t = jnp.argmax(jnp.max(jm_, axis=1)); i_c = jnp.argmax(jm_[i_t])
                     jax.debug.print("[gn-subspace] check control " + str(c_) + ": largest |jvp| {mx:.3e} at observation time index {it} (time {tt}), row {ic}, global column {gc}",
                                     mx=jm_[i_t, i_c], it=i_t, tt=obs_times[i_t], ic=i_c, gc=col[i_t, i_c], ordered=True)
+                    gcol = col[i_t, i_c]
+                    hit = (col == gcol) & v2
+                    jser = jnp.sum(jnp.where(hit, jd.reshape(n_obs, obs_dim), 0.0), axis=1)
+                    fser = jnp.sum(jnp.where(hit, fd.reshape(n_obs, obs_dim), 0.0), axis=1)
+                    jax.debug.print("[gn-subspace] check control " + str(c_) + ": that column over all observation times (0 where not observed): times {t}; jvp {j}; fd {f}",
+                                    t=obs_times, j=jser, f=fser, ordered=True)
                     jax.debug.print("[gn-subspace] check control " + str(c_) + ": RMS Jacobian column {a:.4e}, RMS finite difference (1e-2) {b:.4e}, RMS difference {d:.4e}, max |FD| {mx:.4e}",
                                     a=jnp.sqrt(jnp.sum(jnp.where(vm, Jm[c_] ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1)),
                                     b=jnp.sqrt(jnp.sum(jnp.where(vm, fd ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1)),
