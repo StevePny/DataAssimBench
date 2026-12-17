@@ -143,10 +143,32 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
 
         theta0 = jnp.zeros(m, x_b0.dtype)
         J0, r0 = cost_and_r(theta0)
+        # Diagnostics (OCML, 16 Dec 2026, user: "print out the Jo and Jb terms" and the parameter B against R): with obs_groups (name, first, stop) column ranges of the
+        # global observation vector (the compact layout's per-row column is o["oidx"]), Jb, Jo per group, and per control the RMS of its Jacobian column (B^1/2 e_c mapped to the
+        # observations, i.e. the parameter's background spread in observation space) against the RMS observation error of the group, at the start and at the end.
+        groups = self.obs_groups if self.obs_groups else (("all", 0, 2 ** 62),)
+        col = (o["oidx"] if (isinstance(o, dict) and "oidx" in o) else jnp.broadcast_to(jnp.arange(obs_dim), (n_obs, obs_dim)))
+        gmask = [((col >= a) & (col < b) & valid).reshape(-1) for _, a, b in groups]
+
+        def report(tag, th, r):
+            if not self.verbose:
+                return
+            jax.debug.print("[gn-subspace] " + tag + ": Jb {jb:.6e}  Jo {jo:.6e}", jb=0.5 * jnp.sum(th * th), jo=0.5 * jnp.sum(w * r * r), ordered=True)
+            Jm = jacobian(th)
+            rf = r.reshape(-1)
+            for (gname, _, _), gm in zip(groups, gmask):
+                ng = jnp.maximum(jnp.sum(gm), 1)
+                sig = jnp.sqrt(jnp.sum(jnp.where(gm, 1.0 / jnp.maximum(wf, 1e-30), 0.0)) / ng)
+                jo_g = 0.5 * jnp.sum(jnp.where(gm, wf * rf * rf, 0.0))
+                hb = jnp.sqrt(jnp.sum(jnp.where(gm[None], Jm * Jm, 0.0), axis=1) / ng)
+                jax.debug.print("[gn-subspace] " + tag + " group " + gname + ": n {n}, Jo {jo:.6e} (2Jo/n {q:.3f}), RMS sigma_o {sg:.4g}, residual RMS {rr:.4g}; per control B^1/2 in obs space RMS {hb} (ratio to sigma_o {hr})",
+                                n=jnp.sum(gm), jo=jo_g, q=2 * jo_g / ng, sg=sig, rr=jnp.sqrt(jnp.sum(jnp.where(gm, rf * rf, 0.0)) / ng), hb=hb, hr=hb / jnp.maximum(sig, 1e-30), ordered=True)
         A0, gb0 = jnp.zeros((m, m), x_b0.dtype), jnp.zeros(m, x_b0.dtype)
+        report("start", theta0, r0)
         (theta, _, Jend, _, _, _, _), Js = jax.lax.scan(lm_iter, (theta0, jnp.asarray(self.lm_lambda0, x_b0.dtype), J0, r0, A0, gb0, jnp.asarray(True)),
                                                          jnp.arange(self.num_iters))
         jax.debug.callback(functools.partial(stop_if_nonfinite, tag="gn-subspace"), Jend, self.num_iters, ordered=True)
+        report("end", theta, cost_and_r(theta)[1])
         if self.verbose:
             jax.debug.print("[gn-subspace] cost {j0:.6e} -> {j1:.6e} in {n} iterations ({m} controls)", j0=Js[0], j1=Jend, n=self.num_iters, m=m)
         x_a = x_b0 + apply_B_half(jnp.concatenate([jnp.zeros(nf, theta.dtype), theta]))
