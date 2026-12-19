@@ -356,6 +356,15 @@ def quadratic_cost(
     v_full = v_total + delta_v
     J_b = 0.5 * jnp.sum(v_full * v_full)
     dx0 = apply_B_half(delta_v)
+    from dabench.dacycler import _var4d_weak_utils as _wu  # (lazy: the weak utils import this module)
+    if _wu.OBS_IN_SCAN:  # OceanCurrentsML, 19 Dec 2026: the strong constraint uses the in-scan observation too (the forced scan with one zero forcing row, which adds
+        # exactly 0): without it the strong window stacked the (T + 1, D) increment trajectory and its cotangent and needed ~2x the weak window's memory
+        # (North Sea 1.17 vs .62 GB; North Atlantic > 16 GB vs 9.1 GB, MemoryError at block 2)
+        Hdx = _wu.window_tlm_obs_forced(tlm_op, x_b_traj, dx0, jnp.zeros((1,) + dx0.shape, dx0.dtype), Hs, obs_window_indices, aux=aux)
+        resid = Hdx - innovations
+        w = jnp.broadcast_to(R_inv_diag, resid.shape)
+        per_i = 0.5 * jnp.sum(w * resid * resid, axis=-1)
+        return J_b + jnp.sum(jnp.where(obs_time_mask, per_i, 0.0))
     dx_traj = (window_tlm_rollout(tlm_op, x_b_traj, dx0) if aux is None
                else window_tlm_rollout(tlm_op, x_b_traj, dx0, aux=aux))
 

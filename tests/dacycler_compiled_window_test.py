@@ -379,6 +379,29 @@ def test_observations_in_the_scan_give_the_same_analysis(eta_mode, block):
     np.testing.assert_allclose(np.asarray(res[True][0]['x'].data), np.asarray(res[False][0]['x'].data), rtol=1e-8, atol=1e-10)
 
 
+@pytest.mark.parametrize("block", [None, 2])
+def test_observations_in_the_scan_strong_constraint(block):
+    """OceanCurrentsML, 19 Dec 2026: the strong constraint (Var4DOperator) with set_obs_in_scan(True) uses the in-scan observation (zero forcing) and gives the
+    analysis of the stacked path (it used to ignore the switch and stack the (T + 1, D) increment trajectory: ~2x the weak window's memory)."""
+    from dabench.dacycler import _var4d_operator_utils as ou
+    from dabench.dacycler import _var4d_weak_utils as wu
+    f, truth, xb = _setup()
+    obs = obs_vector(truth, LOCS)
+    common = dict(start_time=0.0, obs_vector=obs, obs_error_sd=0.05, n_cycles=2, analysis_window=float(S - 1), return_forecast=True, return_background=True)
+    res = {}
+    try:
+        ou.set_tlm_checkpoint_block(block)
+        wu.set_obs_per_step_max(4)
+        for on in (False, True):
+            wu.set_obs_in_scan(on)
+            res[on] = _inputs_cycler(dab.dacycler.Var4DOperator).cycle(input_state=state(xb), model_inputs=jnp.asarray(f), **common)
+    finally:
+        wu.set_obs_in_scan(False)
+        wu.set_obs_per_step_max(1)
+        ou.set_tlm_checkpoint_block(None)
+    np.testing.assert_allclose(np.asarray(res[True][0]['x'].data), np.asarray(res[False][0]['x'].data), rtol=1e-8, atol=1e-10)
+
+
 def test_auto_checkpoint_block_gives_the_same_analysis(monkeypatch):
     """OceanCurrentsML, 18 Nov 2026: set_tlm_checkpoint_auto chooses the block from the compiled memory (a fake 1 GB device here, so a block is chosen)
     and the analysis equals the unchekpointed one."""
