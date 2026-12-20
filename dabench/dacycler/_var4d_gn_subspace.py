@@ -172,6 +172,19 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
                     e_ = jnp.zeros(m, th.dtype).at[c_].set(self.jac_check_step)
                     fd = (G(th + e_).reshape(-1) - G(th - e_).reshape(-1)) / (2 * self.jac_check_step)  # centred
                     jd = jax.jvp(G, (th,), (jnp.zeros(m, th.dtype).at[c_].set(1.0),))[1].reshape(-1)  # the same column without vmap / chunking
+                    # verdict first (OCML, 20 Dec 2026: the step-by-step diagnostics below cost ~30 min per control on CPU; fail before them)
+                    if self.jac_check_tol is not None:
+                        ja_ = jnp.sqrt(jnp.sum(jnp.where(vm, Jm[c_] ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1))
+                        fa_ = jnp.sqrt(jnp.sum(jnp.where(vm, fd ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1))
+                        da_ = jnp.sqrt(jnp.sum(jnp.where(vm, (fd - Jm[c_]) ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1))
+                        rel_ = da_ / jnp.maximum(jnp.maximum(ja_, fa_), 1e-30)
+
+                        def _fail(rel, ja, fa, c=c_, tol=self.jac_check_tol):
+                            print(f"[gn-subspace] check control {c} verdict: RMS Jacobian column {float(ja):.4e}, RMS finite difference {float(fa):.4e}, relative difference {float(rel):.3g} (tol {tol})", flush=True)
+                            if not np.isfinite(rel) or rel > tol:
+                                raise RuntimeError(f"[gn-subspace] Jacobian check failed for control {c}: relative difference {float(rel):.3g} > jac_check_tol {tol} "
+                                                   "(the tangent does not match a finite difference of the model; stopping before the iterations)")
+                        jax.debug.callback(_fail, rel_, ja_, fa_, ordered=True)
                     jax.debug.print("[gn-subspace] check control " + str(c_) + ": RMS unbatched jvp {a:.4e} (vs the batched column above / below)",
                                     a=jnp.sqrt(jnp.sum(jnp.where(vm, jd ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1)), ordered=True)
                     v2 = valid.reshape(n_obs, obs_dim)
@@ -213,17 +226,6 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
                                     b=jnp.sqrt(jnp.sum(jnp.where(vm, fd ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1)),
                                     d=jnp.sqrt(jnp.sum(jnp.where(vm, (fd - Jm[c_]) ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1)),
                                     mx=jnp.max(jnp.where(vm, jnp.abs(fd), 0.0)), st=self.jac_check_step, ordered=True)
-                    if self.jac_check_tol is not None:
-                        ja_ = jnp.sqrt(jnp.sum(jnp.where(vm, Jm[c_] ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1))
-                        fa_ = jnp.sqrt(jnp.sum(jnp.where(vm, fd ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1))
-                        da_ = jnp.sqrt(jnp.sum(jnp.where(vm, (fd - Jm[c_]) ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1))
-                        rel_ = da_ / jnp.maximum(jnp.maximum(ja_, fa_), 1e-30)
-
-                        def _fail(rel, c=c_, tol=self.jac_check_tol):
-                            if not np.isfinite(rel) or rel > tol:
-                                raise RuntimeError(f"[gn-subspace] Jacobian check failed for control {c}: relative difference {float(rel):.3g} > jac_check_tol {tol} "
-                                                   "(the tangent does not match a finite difference of the model; stopping before the iterations)")
-                        jax.debug.callback(_fail, rel_, ordered=True)
             for (gname, _, _), gm in zip(groups, gmask):
                 ng = jnp.maximum(jnp.sum(gm), 1)
                 sig = jnp.sqrt(jnp.sum(jnp.where(gm, 1.0 / jnp.maximum(wf, 1e-30), 0.0)) / ng)
