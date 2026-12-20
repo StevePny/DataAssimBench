@@ -76,3 +76,9 @@ def test_jacobian_check_fails_fast():
         _run(dab.dacycler.Var4DGaussNewtonSubspace, n_frozen=0, num_iters=2, jac_chunk=6, verbose=True, jac_check_tol=-1.0)
     with pytest.raises(ValueError, match="needs verbose"):
         _run(dab.dacycler.Var4DGaussNewtonSubspace, n_frozen=0, num_iters=2, jac_check_tol=0.5)
+
+
+def test_jacobian_check_step():
+    """jac_check_step: a larger centred step still passes on the smooth toy (the check is not tied to 1e-2)."""
+    a, _, _ = _run(dab.dacycler.Var4DGaussNewtonSubspace, n_frozen=0, num_iters=2, jac_chunk=6, verbose=True, jac_check_tol=0.5, jac_check_step=0.3)
+    assert np.all(np.isfinite(a))

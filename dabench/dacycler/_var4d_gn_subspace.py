@@ -38,6 +38,8 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
         jac_chunk: Jacobian columns per vectorised forward-mode pass (memory: ``jac_chunk`` tangent copies of one step's working set).
         max_step: Trust radius: the step's norm in control units (prior spreads) is scaled down to it (None: no limit). A rejected step reuses
             the Jacobian and re-solves with more damping (one trial cost, no new Jacobian).
+        jac_check_step: Finite-difference step of the start check in control units (prior spreads; default 1e-2). OCML 20 Dec 2026: a forward model with a
+            saturated small-scale noise floor (~1e-3 m in a day from any perturbation) needs a step whose signal clears it.
         jac_check_tol: Fail fast on the start check (needs ``verbose``): if for any checked control RMS(J column - finite difference) /
             max(RMS J column, RMS finite difference) exceeds this, the run stops at once with a RuntimeError instead of iterating on a Jacobian
             that does not match the model (OCML, 20 Dec 2026: NI / MC / MED stage 1b ran 8 h after a failed check). None: report only.
@@ -45,7 +47,7 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
     """
 
     def __init__(self, *args, n_frozen: int, num_iters: int = 6, lm_lambda0: float = 1e-2, lm_up: float = 10.0,
-                 lm_down: float = 3.0, jac_chunk: int = 16, max_step: float | None = None, jac_check_tol: float | None = None, **kwargs):
+                 lm_down: float = 3.0, jac_chunk: int = 16, max_step: float | None = None, jac_check_tol: float | None = None, jac_check_step: float = 1e-2, **kwargs):
         super().__init__(*args, **kwargs)
         self.n_frozen = int(n_frozen)
         self.num_iters = int(num_iters)
@@ -54,6 +56,7 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
         self.lm_down = float(lm_down)
         self.jac_chunk = int(jac_chunk)
         self.jac_check_tol = None if jac_check_tol is None else float(jac_check_tol)
+        self.jac_check_step = float(jac_check_step)  # the finite-difference step of the start check (control units); a model with a small-scale noise floor needs a step whose signal clears it
         if self.jac_check_tol is not None and not self.verbose:
             raise ValueError("jac_check_tol needs verbose=True (the Jacobian check runs in the verbose start report)")
         self.max_step = None if max_step is None else float(max_step)  # trust region: the step's norm (control units, i.e. prior spreads) is scaled down to max_step
@@ -166,8 +169,8 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
                 g0 = G(th).reshape(-1)
                 vm = valid.reshape(-1)
                 for c_ in range(min(m, 8)):
-                    e_ = jnp.zeros(m, th.dtype).at[c_].set(1e-2)
-                    fd = (G(th + e_).reshape(-1) - g0) / 1e-2
+                    e_ = jnp.zeros(m, th.dtype).at[c_].set(self.jac_check_step)
+                    fd = (G(th + e_).reshape(-1) - G(th - e_).reshape(-1)) / (2 * self.jac_check_step)  # centred
                     jd = jax.jvp(G, (th,), (jnp.zeros(m, th.dtype).at[c_].set(1.0),))[1].reshape(-1)  # the same column without vmap / chunking
                     jax.debug.print("[gn-subspace] check control " + str(c_) + ": RMS unbatched jvp {a:.4e} (vs the batched column above / below)",
                                     a=jnp.sqrt(jnp.sum(jnp.where(vm, jd ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1)), ordered=True)
@@ -185,7 +188,7 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
                     # largest tangent entry with its state index (OCML, 17 Dec 2026: find the step and the state component where the TLM leaves the nonlinear model)
                     x0_ = x_b0 + apply_B_half(jnp.concatenate([jnp.zeros(nf, th.dtype), th]))
                     d0_ = apply_B_half(jnp.concatenate([jnp.zeros(nf, th.dtype), jnp.zeros(m, th.dtype).at[c_].set(1.0)]))
-                    xe_ = x0_ + 1e-2 * d0_
+                    xe_ = x0_ + self.jac_check_step * d0_
 
                     def stp(carry, inp):
                         x, dx, xe = carry
@@ -194,7 +197,7 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
                         xen = F(xe, t_k, u_k)
                         gc_ = jnp.minimum(gcol, x.shape[0] - 1)
                         ia = jnp.argmax(jnp.abs(dxn))
-                        out = (dxn[gc_], (xen[gc_] - xn[gc_]) / 1e-2, jnp.abs(dxn[ia]), ia, jnp.max(jnp.abs(xen - xn)) / 1e-2)
+                        out = (dxn[gc_], (xen[gc_] - xn[gc_]) / self.jac_check_step, jnp.abs(dxn[ia]), ia, jnp.max(jnp.abs(xen - xn)) / self.jac_check_step)
                         return (xn, dxn, xen), out
                     _, (dcol, fcol, dmax, imax, fmax) = jax.lax.scan(stp, (x0_, d0_, xe_), (jnp.arange(S - 1), times, u))
                     sel = jnp.arange(5, S - 1, 6)
@@ -205,11 +208,11 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
                     fser = jnp.sum(jnp.where(hit, fd.reshape(n_obs, obs_dim), 0.0), axis=1)
                     jax.debug.print("[gn-subspace] check control " + str(c_) + ": that column over all observation times (0 where not observed): times {t}; jvp {j}; fd {f}",
                                     t=obs_times, j=jser, f=fser, ordered=True)
-                    jax.debug.print("[gn-subspace] check control " + str(c_) + ": RMS Jacobian column {a:.4e}, RMS finite difference (1e-2) {b:.4e}, RMS difference {d:.4e}, max |FD| {mx:.4e}",
+                    jax.debug.print("[gn-subspace] check control " + str(c_) + ": RMS Jacobian column {a:.4e}, RMS finite difference (step {st:g}) {b:.4e}, RMS difference {d:.4e}, max |FD| {mx:.4e}",
                                     a=jnp.sqrt(jnp.sum(jnp.where(vm, Jm[c_] ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1)),
                                     b=jnp.sqrt(jnp.sum(jnp.where(vm, fd ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1)),
                                     d=jnp.sqrt(jnp.sum(jnp.where(vm, (fd - Jm[c_]) ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1)),
-                                    mx=jnp.max(jnp.where(vm, jnp.abs(fd), 0.0)), ordered=True)
+                                    mx=jnp.max(jnp.where(vm, jnp.abs(fd), 0.0)), st=self.jac_check_step, ordered=True)
                     if self.jac_check_tol is not None:
                         ja_ = jnp.sqrt(jnp.sum(jnp.where(vm, Jm[c_] ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1))
                         fa_ = jnp.sqrt(jnp.sum(jnp.where(vm, fd ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1))
