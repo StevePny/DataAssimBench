@@ -66,3 +66,13 @@ def test_trust_region_and_rejection_reuse():
     assert np.abs(a_tr[0, 0] - a_op[0, 0]).max() < 1e-3
     a_small, _, _ = _run(dab.dacycler.Var4DGaussNewtonSubspace, n_frozen=0, num_iters=2, jac_chunk=6, max_step=1e-3)
     assert np.abs(a_small[0, 0] - np.asarray(xb)).max() < 2 * 1e-3 * SIG_B + 1e-12
+
+
+def test_jacobian_check_fails_fast():
+    """jac_check_tol: a passing check runs on (the toy's tangent matches its finite difference); a failing one stops before the iterations."""
+    a, _, _ = _run(dab.dacycler.Var4DGaussNewtonSubspace, n_frozen=0, num_iters=2, jac_chunk=6, verbose=True, jac_check_tol=0.5)
+    assert np.all(np.isfinite(a))
+    with pytest.raises(Exception, match="Jacobian check failed"):
+        _run(dab.dacycler.Var4DGaussNewtonSubspace, n_frozen=0, num_iters=2, jac_chunk=6, verbose=True, jac_check_tol=-1.0)
+    with pytest.raises(ValueError, match="needs verbose"):
+        _run(dab.dacycler.Var4DGaussNewtonSubspace, n_frozen=0, num_iters=2, jac_check_tol=0.5)

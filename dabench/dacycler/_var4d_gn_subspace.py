@@ -38,11 +38,14 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
         jac_chunk: Jacobian columns per vectorised forward-mode pass (memory: ``jac_chunk`` tangent copies of one step's working set).
         max_step: Trust radius: the step's norm in control units (prior spreads) is scaled down to it (None: no limit). A rejected step reuses
             the Jacobian and re-solves with more damping (one trial cost, no new Jacobian).
+        jac_check_tol: Fail fast on the start check (needs ``verbose``): if for any checked control RMS(J column - finite difference) /
+            max(RMS J column, RMS finite difference) exceeds this, the run stops at once with a RuntimeError instead of iterating on a Jacobian
+            that does not match the model (OCML, 20 Dec 2026: NI / MC / MED stage 1b ran 8 h after a failed check). None: report only.
         **kwargs: As :class:`Var4DOperator` (``B_half_op`` etc.; ``n_outer_loops`` / ``n_inner_loops`` are not used).
     """
 
     def __init__(self, *args, n_frozen: int, num_iters: int = 6, lm_lambda0: float = 1e-2, lm_up: float = 10.0,
-                 lm_down: float = 3.0, jac_chunk: int = 16, max_step: float | None = None, **kwargs):
+                 lm_down: float = 3.0, jac_chunk: int = 16, max_step: float | None = None, jac_check_tol: float | None = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.n_frozen = int(n_frozen)
         self.num_iters = int(num_iters)
@@ -50,6 +53,9 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
         self.lm_up = float(lm_up)
         self.lm_down = float(lm_down)
         self.jac_chunk = int(jac_chunk)
+        self.jac_check_tol = None if jac_check_tol is None else float(jac_check_tol)
+        if self.jac_check_tol is not None and not self.verbose:
+            raise ValueError("jac_check_tol needs verbose=True (the Jacobian check runs in the verbose start report)")
         self.max_step = None if max_step is None else float(max_step)  # trust region: the step's norm (control units, i.e. prior spreads) is scaled down to max_step
         if self.n_frozen < 0 or self.n_frozen >= int(self.system_dim):
             raise ValueError(f"n_frozen={n_frozen} must be in [0, system_dim={self.system_dim})")
@@ -204,6 +210,17 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
                                     b=jnp.sqrt(jnp.sum(jnp.where(vm, fd ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1)),
                                     d=jnp.sqrt(jnp.sum(jnp.where(vm, (fd - Jm[c_]) ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1)),
                                     mx=jnp.max(jnp.where(vm, jnp.abs(fd), 0.0)), ordered=True)
+                    if self.jac_check_tol is not None:
+                        ja_ = jnp.sqrt(jnp.sum(jnp.where(vm, Jm[c_] ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1))
+                        fa_ = jnp.sqrt(jnp.sum(jnp.where(vm, fd ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1))
+                        da_ = jnp.sqrt(jnp.sum(jnp.where(vm, (fd - Jm[c_]) ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1))
+                        rel_ = da_ / jnp.maximum(jnp.maximum(ja_, fa_), 1e-30)
+
+                        def _fail(rel, c=c_, tol=self.jac_check_tol):
+                            if not np.isfinite(rel) or rel > tol:
+                                raise RuntimeError(f"[gn-subspace] Jacobian check failed for control {c}: relative difference {float(rel):.3g} > jac_check_tol {tol} "
+                                                   "(the tangent does not match a finite difference of the model; stopping before the iterations)")
+                        jax.debug.callback(_fail, rel_, ordered=True)
             for (gname, _, _), gm in zip(groups, gmask):
                 ng = jnp.maximum(jnp.sum(gm), 1)
                 sig = jnp.sqrt(jnp.sum(jnp.where(gm, 1.0 / jnp.maximum(wf, 1e-30), 0.0)) / ng)
