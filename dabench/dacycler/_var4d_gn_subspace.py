@@ -40,6 +40,10 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
             the Jacobian and re-solves with more damping (one trial cost, no new Jacobian).
         jac_check_step: Finite-difference step of the start check in control units (prior spreads; default 1e-2). OCML 20 Dec 2026: a forward model with a
             saturated small-scale noise floor (~1e-3 m in a day from any perturbation) needs a step whose signal clears it.
+        jac_check_noise: (pass_mult, ident_mult) or None. The model's own noise in the finite difference is measured once (a +/-1e-12 perturbation of control 0, scaled
+            like the check's difference): a control passes if its tangent matches within jac_check_tol OR within pass_mult x that noise; a control whose finite-difference
+            signal is below ident_mult x the noise is reported as not identifiable in this window (no failure). OCML 20 Dec 2026: a fixed-size mm noise floor made a weak
+            control (bbl_coef, 40x weaker) fail at 32 % while its tangent was right.
         jac_check_tol: Fail fast on the start check (needs ``verbose``): if for any checked control RMS(J column - finite difference) /
             max(RMS J column, RMS finite difference) exceeds this, the run stops at once with a RuntimeError instead of iterating on a Jacobian
             that does not match the model (OCML, 20 Dec 2026: NI / MC / MED stage 1b ran 8 h after a failed check). None: report only.
@@ -47,7 +51,7 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
     """
 
     def __init__(self, *args, n_frozen: int, num_iters: int = 6, lm_lambda0: float = 1e-2, lm_up: float = 10.0,
-                 lm_down: float = 3.0, jac_chunk: int = 16, max_step: float | None = None, jac_check_tol: float | None = None, jac_check_step: float = 1e-2, **kwargs):
+                 lm_down: float = 3.0, jac_chunk: int = 16, max_step: float | None = None, jac_check_tol: float | None = None, jac_check_step: float = 1e-2, jac_check_noise: tuple | None = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.n_frozen = int(n_frozen)
         self.num_iters = int(num_iters)
@@ -56,7 +60,8 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
         self.lm_down = float(lm_down)
         self.jac_chunk = int(jac_chunk)
         self.jac_check_tol = None if jac_check_tol is None else float(jac_check_tol)
-        self.jac_check_step = float(jac_check_step)  # the finite-difference step of the start check (control units); a model with a small-scale noise floor needs a step whose signal clears it
+        self.jac_check_step = float(jac_check_step)
+        self.jac_check_noise = None if jac_check_noise is None else tuple(float(x) for x in jac_check_noise)  # (pass_mult, ident_mult): noise-aware verdict  # the finite-difference step of the start check (control units); a model with a small-scale noise floor needs a step whose signal clears it
         if self.jac_check_tol is not None and not self.verbose:
             raise ValueError("jac_check_tol needs verbose=True (the Jacobian check runs in the verbose start report)")
         self.max_step = None if max_step is None else float(max_step)  # trust region: the step's norm (control units, i.e. prior spreads) is scaled down to max_step
@@ -168,6 +173,13 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
             if tag == "start":  # the Jacobian column against a finite difference of G itself (1e-2 spread): a mismatch is a JVP / path bug, not the model's TLM
                 g0 = G(th).reshape(-1)
                 vm = valid.reshape(-1)
+                if self.jac_check_noise is not None:  # the noise of the model in the check's finite difference: a perturbation too small to have any real effect
+                    e0_ = jnp.zeros(m, th.dtype).at[0].set(1e-12)
+                    nfd_ = (G(th + e0_).reshape(-1) - G(th - e0_).reshape(-1)) / (2 * self.jac_check_step)
+                    noise_ = jnp.sqrt(jnp.sum(jnp.where(vm, nfd_ ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1))
+                    jax.debug.print("[gn-subspace] check noise floor: RMS finite difference of a +/-1e-12 perturbation (in step {st:g} units) {n:.4e}", st=self.jac_check_step, n=noise_, ordered=True)
+                else:
+                    noise_ = jnp.zeros((), th.dtype)
                 for c_ in range(min(m, 8)):
                     e_ = jnp.zeros(m, th.dtype).at[c_].set(self.jac_check_step)
                     fd = (G(th + e_).reshape(-1) - G(th - e_).reshape(-1)) / (2 * self.jac_check_step)  # centred
@@ -179,12 +191,16 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
                         da_ = jnp.sqrt(jnp.sum(jnp.where(vm, (fd - Jm[c_]) ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1))
                         rel_ = da_ / jnp.maximum(jnp.maximum(ja_, fa_), 1e-30)
 
-                        def _fail(rel, ja, fa, c=c_, tol=self.jac_check_tol):
-                            print(f"[gn-subspace] check control {c} verdict: RMS Jacobian column {float(ja):.4e}, RMS finite difference {float(fa):.4e}, relative difference {float(rel):.3g} (tol {tol})", flush=True)
-                            if not np.isfinite(rel) or rel > tol:
+                        def _fail(rel, ja, fa, dd, nz, c=c_, tol=self.jac_check_tol, nm=self.jac_check_noise):
+                            pm_, im_ = nm if nm is not None else (0.0, 0.0)
+                            ok_noise = nm is not None and float(dd) <= pm_ * float(nz)
+                            ident = nm is None or float(fa) >= im_ * float(nz)
+                            print(f"[gn-subspace] check control {c} verdict: RMS Jacobian column {float(ja):.4e}, RMS finite difference {float(fa):.4e}, relative difference {float(rel):.3g} "
+                                  f"(tol {tol}); RMS difference {float(dd):.3e} vs noise {float(nz):.3e}" + ("" if ident else f"; NOT IDENTIFIABLE in this window (signal < {im_:g} x noise)"), flush=True)
+                            if not np.isfinite(rel) or (rel > tol and not ok_noise):
                                 raise RuntimeError(f"[gn-subspace] Jacobian check failed for control {c}: relative difference {float(rel):.3g} > jac_check_tol {tol} "
                                                    "(the tangent does not match a finite difference of the model; stopping before the iterations)")
-                        jax.debug.callback(_fail, rel_, ja_, fa_, ordered=True)
+                        jax.debug.callback(_fail, rel_, ja_, fa_, da_, noise_, ordered=True)
                     jax.debug.print("[gn-subspace] check control " + str(c_) + ": RMS unbatched jvp {a:.4e} (vs the batched column above / below)",
                                     a=jnp.sqrt(jnp.sum(jnp.where(vm, jd ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1)), ordered=True)
                     v2 = valid.reshape(n_obs, obs_dim)

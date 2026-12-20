@@ -82,3 +82,11 @@ def test_jacobian_check_step():
     """jac_check_step: a larger centred step still passes on the smooth toy (the check is not tied to 1e-2)."""
     a, _, _ = _run(dab.dacycler.Var4DGaussNewtonSubspace, n_frozen=0, num_iters=2, jac_chunk=6, verbose=True, jac_check_tol=0.5, jac_check_step=0.3)
     assert np.all(np.isfinite(a))
+
+
+def test_jacobian_check_noise():
+    """jac_check_noise (pass_mult, ident_mult): the noise floor is measured and reported; a passing check still passes; with pass_mult 0 the percentage gate alone decides."""
+    a, _, _ = _run(dab.dacycler.Var4DGaussNewtonSubspace, n_frozen=0, num_iters=2, jac_chunk=6, verbose=True, jac_check_tol=0.5, jac_check_step=0.3, jac_check_noise=(2.0, 3.0))
+    assert np.all(np.isfinite(a))
+    with pytest.raises(Exception, match="Jacobian check failed"):
+        _run(dab.dacycler.Var4DGaussNewtonSubspace, n_frozen=0, num_iters=2, jac_chunk=6, verbose=True, jac_check_tol=-1.0, jac_check_step=0.3, jac_check_noise=(0.0, 3.0))
