@@ -51,26 +51,43 @@ OPTIMIZERS = {"sgd": optax.sgd, "adam": optax.adam, "lbfgs": None}  # lbfgs: opt
 
 def lanczos_eigs(matvec: Callable, q0: jax.Array, k: int):
     """``k`` Lanczos steps (full reorthogonalisation) of the symmetric operator
-    ``matvec`` from ``q0``: the Ritz values ``(k,)`` and vectors ``(k, n)``."""
+    ``matvec`` from ``q0``: the Ritz values ``(k,)`` and vectors ``(k, n)``.
+
+    When the Krylov space of ``q0`` is exhausted (few observed directions, or
+    equal eigenvalues, of which it holds one direction each), the iteration
+    goes on from a random direction orthogonal to the vectors so far. The pairs
+    left when these span the whole space, or all of them for ``q0 = 0``, are
+    zero."""
     n = q0.shape[0]
-    q = q0 / jnp.linalg.norm(q0)
+    tiny = 1e3 * jnp.finfo(q0.dtype).eps
+    unit = lambda w, size, ok: jnp.where(ok, w / jnp.where(ok, size, 1.0), 0.0)  # noqa: E731
+    n0 = jnp.linalg.norm(q0)
     Q = jnp.zeros((k, n), q0.dtype)
     alpha = jnp.zeros(k, q0.dtype)
     beta = jnp.zeros(k, q0.dtype)
+
+    def orthogonal(Q, w):   # twice: once leaves rounding errors when little of w is new
+        w = w - Q.T @ (Q @ w)
+        return w - Q.T @ (Q @ w)
 
     def body(i, carry):
         Q, alpha, beta, q, q_prev, b_prev = carry
         Q = Q.at[i].set(q)
         w = matvec(q) - b_prev * q_prev
         a = jnp.vdot(q, w)
-        w = w - a * q
-        w = w - Q.T @ (Q @ w)          # full reorthogonalisation (rows beyond i are zero)
+        w = orthogonal(Q, w - a * q)    # (rows of Q beyond i are zero)
         b = jnp.linalg.norm(w)
-        q_next = jnp.where(b > 0, w / jnp.where(b > 0, b, 1.0), jnp.zeros_like(w))
-        return (Q, alpha.at[i].set(a), beta.at[i].set(b), q_next, q, b)
+        alpha = alpha.at[i].set(a)
+        more = b > tiny * jnp.max(jnp.abs(alpha))   # else w is rounding noise, not a direction
+        b = jnp.where(more, b, 0.0)
+        r = jax.random.normal(jax.random.PRNGKey(i), (n,), q0.dtype)
+        r = orthogonal(Q, r / jnp.linalg.norm(r))
+        nr = jnp.linalg.norm(r)
+        fresh = unit(r, nr, (nr > jnp.sqrt(tiny)) & (n0 > 0))
+        return (Q, alpha, beta.at[i].set(b), jnp.where(more, unit(w, b, more), fresh), q, b)
 
     Q, alpha, beta, *_ = jax.lax.fori_loop(
-        0, k, body, (Q, alpha, beta, q, jnp.zeros_like(q), jnp.asarray(0.0, q0.dtype)))
+        0, k, body, (Q, alpha, beta, unit(q0, n0, n0 > 0), jnp.zeros_like(q0), jnp.asarray(0.0, q0.dtype)))
     T = jnp.diag(alpha) + jnp.diag(beta[:-1], 1) + jnp.diag(beta[:-1], -1)
     lam, S = jnp.linalg.eigh(T)
     return lam, S.T @ Q
@@ -112,6 +129,14 @@ def stop_if_nonfinite(J, k, tag):
             f"[{tag}] non-finite cost {float(J)} at optimizer step {int(k)} "
             "(the model blew up at the current control: lower the learning "
             "rate or use line_search)")
+
+
+def checked_end(cost: Callable, x: jax.Array, n: int, tag: str) -> jax.Array:
+    """The cost after the last of ``n`` optimizer steps, checked: the steps
+    check the cost at their start only."""
+    J = cost(x)
+    jax.debug.callback(functools.partial(stop_if_nonfinite, tag=tag), J, n, ordered=True)
+    return J
 
 
 def lm_inverse(lam: jax.Array, U: jax.Array) -> Callable:
@@ -176,13 +201,10 @@ class Var4DBackpropMF(Var4DOperator):
         self.lbfgs_linesearch = lbfgs_linesearch  # 16 Dec 2026: the GS 1/20 window cost stalled the zoom search (strong Wolfe) after 5 steps  # optimizer "lbfgs": gradient pairs kept (line_search: the zoom search's maximum steps)
 
     def _window_inputs(self, x_b0, obs_vals, obs_loc_indices, obs_loc_mask,
-                       obs_time_mask, obs_times, obs_error_sd, cur_time, u,
+                       obs_time_mask, obs_times, obs_error_sd, times, u,
                        o):
         S = int(self.steps_per_window)
-        times = cur_time + jnp.arange(S - 1) * self.delta_t
-        owi = jnp.argmin(jnp.abs(obs_times[:, None]
-                                 - (cur_time + self._model_timesteps)[None]),
-                         axis=1)
+        owi = self._obs_steps(obs_times)
         Hs = self._resolve_Hs_inputs(obs_vals, obs_loc_indices,
                                      obs_loc_mask, o)
         R_inv = r_inv_diagonal(self.R, obs_vals.shape[-1], obs_error_sd)
@@ -248,8 +270,9 @@ class Var4DBackpropMF(Var4DOperator):
 
             (v, _), Js = jax.lax.scan(step_lbfgs, (v, state), jnp.arange(self.num_iters))
             x_a = x_b0 + apply_B_half(v)
+            J_end = checked_end(cost, v, self.num_iters, "backprop-mf")
             if self.verbose:
-                jax.debug.print("[backprop-mf] cost {j0:.6e} -> {j1:.6e} in {n} L-BFGS steps", j0=Js[0], j1=cost(v), n=self.num_iters)
+                jax.debug.print("[backprop-mf] cost {j0:.6e} -> {j1:.6e} in {n} L-BFGS steps", j0=Js[0], j1=J_end, n=self.num_iters)
             return x_a, model_rollout(F, x_a, times, u)
 
         sched = optax.exponential_decay(self.learning_rate, 1, self.lr_decay)
@@ -268,8 +291,9 @@ class Var4DBackpropMF(Var4DOperator):
             return (optax.apply_updates(v, upd), state), J
 
         (v, _), Js = jax.lax.scan(step, (v, state), jnp.arange(self.num_iters))
+        J_end = checked_end(cost, v, self.num_iters, "backprop-mf")
         x_a = x_b0 + apply_B_half(v)
         if self.verbose:
             jax.debug.print("[backprop-mf] cost {j0:.6e} -> {j1:.6e} in {n} steps; Ritz values {lo:.3g}..{hi:.3g}",
-                            j0=Js[0], j1=Js[-1], n=self.num_iters, lo=jnp.min(lam, initial=1.0), hi=jnp.max(lam, initial=1.0))
+                            j0=Js[0], j1=J_end, n=self.num_iters, lo=jnp.min(lam, initial=1.0), hi=jnp.max(lam, initial=1.0))
         return x_a, model_rollout(F, x_a, times, u)

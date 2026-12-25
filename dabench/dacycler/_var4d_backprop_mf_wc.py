@@ -28,7 +28,7 @@ import jax.numpy as jnp
 import optax
 
 from dabench.dacycler._per_time_h import r_inv_diagonal
-from dabench.dacycler._var4d_backprop_mf import OPTIMIZERS, Var4DBackpropMF, backtrack, lanczos_eigs, lm_inverse, stop_if_nonfinite
+from dabench.dacycler._var4d_backprop_mf import OPTIMIZERS, Var4DBackpropMF, backtrack, checked_end, lanczos_eigs, lm_inverse, stop_if_nonfinite
 from dabench.dacycler._var4d_operator_wc import Var4DOperatorWC
 from dabench.dacycler._var4d_weak_utils import expand_eta, forced_rollout, model_rollout, n_eta
 
@@ -61,18 +61,15 @@ class Var4DBackpropMFWC(Var4DOperatorWC):
         self.line_search = int(line_search)
 
     def _window_inputs(self, x_b0, obs_vals, obs_loc_indices, obs_loc_mask,
-                       obs_time_mask, obs_times, obs_error_sd, cur_time, u,
+                       obs_time_mask, obs_times, obs_error_sd, times, u,
                        o):
         if self._apply_Q_half is None:
             return Var4DBackpropMF._window_inputs(
                     self, x_b0, obs_vals, obs_loc_indices, obs_loc_mask,
-                    obs_time_mask, obs_times, obs_error_sd, cur_time, u, o)
+                    obs_time_mask, obs_times, obs_error_sd, times, u, o)
         S = int(self.steps_per_window)
         T = S - 1
-        times = cur_time + jnp.arange(T) * self.delta_t
-        owi = jnp.argmin(jnp.abs(obs_times[:, None]
-                                 - (cur_time + self._model_timesteps)[None]),
-                         axis=1)
+        owi = self._obs_steps(obs_times)
         Hs = self._resolve_Hs_inputs(obs_vals, obs_loc_indices,
                                      obs_loc_mask, o)
         R_inv = r_inv_diagonal(self.R, obs_vals.shape[-1], obs_error_sd)
@@ -148,11 +145,12 @@ class Var4DBackpropMFWC(Var4DOperatorWC):
             return (optax.apply_updates(z, upd), state), J
 
         (z, _), Js = jax.lax.scan(step, (z, state), jnp.arange(self.num_iters))
+        J_end = checked_end(cost, z, self.num_iters, "backprop-mf-wc")
         v, chi = split(z)
         x_a = x_b0 + apply_B_half(v)
         if self.verbose:
             jax.debug.print("[backprop-mf-wc] cost {j0:.6e} -> {j1:.6e} in {n} steps; Ritz values {lo:.3g}..{hi:.3g}",
-                            j0=Js[0], j1=Js[-1], n=self.num_iters, lo=jnp.min(lam, initial=1.0), hi=jnp.max(lam, initial=1.0))
+                            j0=Js[0], j1=J_end, n=self.num_iters, lo=jnp.min(lam, initial=1.0), hi=jnp.max(lam, initial=1.0))
         if self.forecast_with_eta:
             return x_a, forced_rollout(F, x_a, eta_seq(chi), times=times, inputs=u)
         return x_a, model_rollout(F, x_a, times, u)

@@ -26,6 +26,11 @@ from dabench.dacycler._var4d_operator import Var4DOperator
 from dabench.dacycler._var4d_weak_utils import model_rollout
 
 
+def _warn_no_floor(noise):
+    if not float(noise) > 0:
+        print("[gn-subspace] check noise floor NOT MEASURED: the perturbation changed no observed value; jac_check_noise has no effect", flush=True)
+
+
 class Var4DGaussNewtonSubspace(Var4DOperator):
     """Levenberg-Marquardt 4D-Var on the control entries after ``n_frozen`` (see the module docstring).
 
@@ -40,7 +45,7 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
             the Jacobian and re-solves with more damping (one trial cost, no new Jacobian).
         jac_check_step: Finite-difference step of the start check in control units (prior spreads; default 1e-2). OCML 20 Dec 2026: a forward model with a
             saturated small-scale noise floor (~1e-3 m in a day from any perturbation) needs a step whose signal clears it.
-        jac_check_noise: (pass_mult, ident_mult) or None. The model's own noise in the finite difference is measured once (a +/-1e-12 perturbation of control 0, scaled
+        jac_check_noise: (pass_mult, ident_mult) or None. The model's own noise in the finite difference is measured once (control 0 changed by a few units in the last place, scaled
             like the check's difference): a control passes if its tangent matches within jac_check_tol OR within pass_mult x that noise; a control whose finite-difference
             signal is below ident_mult x the noise is reported as not identifiable in this window (no failure). OCML 20 Dec 2026: a fixed-size mm noise floor made a weak
             control (bbl_coef, 40x weaker) fail at 32 % while its tangent was right.
@@ -68,14 +73,14 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
         if self.n_frozen < 0 or self.n_frozen >= int(self.system_dim):
             raise ValueError(f"n_frozen={n_frozen} must be in [0, system_dim={self.system_dim})")
 
+    def _obs_times_per_step(self) -> tuple:
+        return 1, "Var4DGaussNewtonSubspace applies one observation time per model step"
+
     def _window_inputs(self, x_b0, obs_vals, obs_loc_indices, obs_loc_mask,
-                       obs_time_mask, obs_times, obs_error_sd, cur_time, u,
+                       obs_time_mask, obs_times, obs_error_sd, times, u,
                        o):
         S = int(self.steps_per_window)
-        times = cur_time + jnp.arange(S - 1) * self.delta_t
-        owi = jnp.argmin(jnp.abs(obs_times[:, None]
-                                 - (cur_time + self._model_timesteps)[None]),
-                         axis=1)
+        owi = self._obs_steps(obs_times)
         Hs = self._resolve_Hs_inputs(obs_vals, obs_loc_indices,
                                      obs_loc_mask, o)
         R_inv = r_inv_diagonal(self.R, obs_vals.shape[-1], obs_error_sd)
@@ -87,8 +92,8 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
                  & (jnp.broadcast_to(R_inv, obs_vals.shape) > 0))
         y = jnp.where(valid, obs_vals, 0.0)
         w = jnp.where(valid, jnp.broadcast_to(R_inv, obs_vals.shape), 0.0)
-        # the observation time of each window step (-1: none); one observation time per step at most
-        step_obs = jnp.full(S, -1, dtype=jnp.int32).at[owi].set(jnp.arange(n_obs, dtype=jnp.int32))
+        # the observation time of each window step (-1: none), padding rows left out; one per step (_obs_times_per_step, checked before the window)
+        step_obs = jnp.full(S, -1, dtype=jnp.int32).at[jnp.where(jnp.asarray(obs_time_mask, bool), owi, S)].set(jnp.arange(n_obs, dtype=jnp.int32), mode="drop")
 
         tlm_op = self._tlm_op_inputs(x_b0)
         apply_B_half = self._ensure_B_half(
@@ -160,7 +165,7 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
         # Diagnostics (OCML, 16 Dec 2026, user: "print out the Jo and Jb terms" and the parameter B against R): with obs_groups (name, first, stop) column ranges of the
         # global observation vector (the compact layout's per-row column is o["oidx"]), Jb, Jo per group, and per control the RMS of its Jacobian column (B^1/2 e_c mapped to the
         # observations, i.e. the parameter's background spread in observation space) against the RMS observation error of the group, at the start and at the end.
-        groups = self.obs_groups if self.obs_groups else (("all", 0, 2 ** 62),)
+        groups = self.obs_groups if self.obs_groups else (("all", 0, int(jnp.iinfo(jnp.int32).max)),)
         col = (o["oidx"] if (isinstance(o, dict) and "oidx" in o) else jnp.broadcast_to(jnp.arange(obs_dim), (n_obs, obs_dim)))
         gmask = [((col >= a) & (col < b) & valid).reshape(-1) for _, a, b in groups]
 
@@ -174,10 +179,16 @@ class Var4DGaussNewtonSubspace(Var4DOperator):
                 g0 = G(th).reshape(-1)
                 vm = valid.reshape(-1)
                 if self.jac_check_noise is not None:  # the noise of the model in the check's finite difference: a perturbation too small to have any real effect
-                    e0_ = jnp.zeros(m, th.dtype).at[0].set(1e-12)
+                    # the smallest change of control 0 that the working precision keeps: a few units in the last place of the state entry it moves most (of 1 where the
+                    # background is smaller: a parameter's deviation is added to its value inside the model); 1e-12 alone is lost in float32
+                    dx_ = apply_B_half(jnp.zeros(D, th.dtype).at[nf].set(1.0))
+                    i0_ = jnp.argmax(jnp.abs(dx_))
+                    eps_ = jnp.maximum(1e-12, 8 * jnp.finfo(th.dtype).eps * jnp.maximum(jnp.abs(x_b0[i0_]), 1.0) / jnp.maximum(jnp.abs(dx_[i0_]), 1e-30))
+                    e0_ = jnp.zeros(m, th.dtype).at[0].set(eps_)
                     nfd_ = (G(th + e0_).reshape(-1) - G(th - e0_).reshape(-1)) / (2 * self.jac_check_step)
                     noise_ = jnp.sqrt(jnp.sum(jnp.where(vm, nfd_ ** 2, 0.0)) / jnp.maximum(jnp.sum(vm), 1))
-                    jax.debug.print("[gn-subspace] check noise floor: RMS finite difference of a +/-1e-12 perturbation (in step {st:g} units) {n:.4e}", st=self.jac_check_step, n=noise_, ordered=True)
+                    jax.debug.print("[gn-subspace] check noise floor: RMS finite difference of a +/-{e:.1e} perturbation (in step {st:g} units) {n:.4e}", st=self.jac_check_step, e=eps_, n=noise_, ordered=True)
+                    jax.debug.callback(_warn_no_floor, noise_, ordered=True)
                 else:
                     noise_ = jnp.zeros((), th.dtype)
                 for c_ in range(min(m, 8)):

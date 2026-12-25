@@ -33,6 +33,7 @@ from typing import Any, Callable
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 
 @jax.tree_util.register_pytree_node_class
@@ -250,8 +251,11 @@ def r_inv_diagonal(R: Any, obs_dim: int, obs_error_sd: Any) -> jax.Array:
     ``R`` None -> ``1 / obs_error_sd**2`` (scalar or per-obs vector),
     broadcast; a 2-D ``obs_error_sd`` ``(n_times, obs_dim)`` (an error paired
     with each observation value, compiled-window path) gives the
-    ``(n_times, obs_dim)`` array, 0 where the error is NaN or not positive; ``R`` 1-D -> per-obs VARIANCE vector, ``1 / R``; ``R`` 2-D ->
-    an explicit dense R from the caller, ``diag(inv(R))`` (legacy).
+    ``(n_times, obs_dim)`` array, 0 where the error is NaN or not positive; a NaN
+    in a 1-D error has zero weight too; ``R`` 1-D -> per-obs VARIANCE vector,
+    ``1 / R``; ``R`` 2-D -> a diagonal matrix, ``1 / diag(R)``. A correlated
+    ``R`` (non-zero off the diagonal) is refused: the operator solvers weight
+    every observation on its own.
     """
     if R is None:
         sd = jnp.asarray(obs_error_sd)
@@ -259,9 +263,33 @@ def r_inv_diagonal(R: Any, obs_dim: int, obs_error_sd: Any) -> jax.Array:
             # one error per (time, observation): zero weight where there is none (NaN, <= 0)
             good = jnp.isfinite(sd) & (sd > 0)
             return jnp.where(good, 1.0 / jnp.where(good, sd, 1.0) ** 2, 0.0)
-        return jnp.broadcast_to(1.0 / sd ** 2, (int(obs_dim),))
+        w = 1.0 / sd ** 2
+        return jnp.broadcast_to(jnp.where(jnp.isnan(w), 0.0, w), (int(obs_dim),))
+    if jnp.ndim(R) == 2:
+        check_uncorrelated(R)
+        return 1.0 / jnp.diag(jnp.asarray(R))
     R = jnp.asarray(R)
-    if R.ndim <= 1:
-        return jnp.broadcast_to(1.0 / R, (int(obs_dim),))
-    import jax.scipy as jscipy
-    return jnp.diag(jscipy.linalg.inv(R))
+    return jnp.broadcast_to(1.0 / R, (int(obs_dim),))
+
+
+def check_uncorrelated(R: Any) -> None:
+    """Stop on a 2-D ``R`` with non-zero entries off the diagonal (a traced ``R``: when it is computed)."""
+    def stop(R):
+        R = np.asarray(R)
+        if np.any(R[~np.eye(R.shape[0], dtype=bool)] != 0):
+            raise ValueError(
+                "R has correlated observation errors (non-zero off its diagonal): "
+                "the operator 4D-Var solvers take one error per observation only "
+                "(Var4D uses the full matrix)")
+
+    if isinstance(R, jax.core.Tracer):
+        jax.debug.callback(stop, R)
+    else:
+        stop(R)
+
+
+def drop_missing(obs_vals: Any, R_inv: Any) -> tuple[jax.Array, jax.Array]:
+    """``(values, weights)`` with a missing (non-finite) observation as value 0 and weight 0, weights of the values' shape. Zero weight alone is not
+    enough: 0 * NaN is NaN."""
+    ok = jnp.isfinite(obs_vals)
+    return jnp.where(ok, obs_vals, 0.0), jnp.where(ok, jnp.broadcast_to(R_inv, jnp.shape(obs_vals)), 0.0)

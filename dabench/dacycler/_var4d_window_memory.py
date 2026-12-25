@@ -8,7 +8,7 @@ import jax
 import numpy as np
 
 
-def _report_consts(fn: Callable, jitted: Callable, top: int = 15) -> Callable:
+def report_consts(fn: Callable, jitted: Callable, top: int = 15) -> Callable:
     """``jitted`` that, on its first call, prints the arrays the window
     captures as constants (``DABENCH_REPORT_CONSTS=1``): anything the window
     reaches through ``self`` or a closure instead of its arguments is built
@@ -28,13 +28,13 @@ def _report_consts(fn: Callable, jitted: Callable, top: int = 15) -> Callable:
             for s, sh, dt in sizes[:top]:
                 print(f"[window-consts]   {s / 1e6:9.2f} MB  {dt}  {sh}",
                       flush=True)
-            _report_memory(jitted, args, top)
+            report_memory(jitted, args, top)
         return jitted(*args)
 
     return call
 
 
-def _report_memory(jitted: Callable, args, top: int = 15) -> None:
+def report_memory(jitted: Callable, args, top: int = 15) -> None:
     """Print the compiled window's memory analysis (arguments, outputs,
     temporaries) and its largest buffers, from the optimised HLO
     (``DABENCH_REPORT_CONSTS=1``): finds which array of the window needs
@@ -71,43 +71,67 @@ def _report_memory(jitted: Callable, args, top: int = 15) -> None:
               flush=True)
 
 
-def _auto_block(fn: Callable, T: int, frac: float) -> Callable:
-    """The jitted window with the TLM checkpoint block chosen on its first call (OceanCurrentsML, 18 Nov 2026): the window is compiled at two block
-    lengths, its memory (arguments + outputs + temporaries, XLA memory analysis) fitted as a + c k, and the largest divisor of T whose predicted memory is
-    within ``frac`` of the device limit is used (a longer block = less recomputation). No device limit (CPU): no checkpointing. Fails if even the
-    smallest block does not fit. The choice is printed and kept in ``_var4d_operator_utils.TLM_CHECKPOINT_BLOCK``."""
-    from dabench.dacycler import _var4d_operator_utils as ou
+def auto_block(build: Callable, T: int, frac: float, chosen: Callable) -> Callable:
+    """The jitted window with the TLM checkpoint block chosen on its first
+    call: the longest block (a divisor of the ``T`` steps; ``T`` itself: a
+    plain scan) whose compiled memory is within ``frac`` of the device limit.
+    A longer block recomputes less.
+
+    ``build(block)`` gives the window with that block as a NEW function object
+    (jax.jit reuses the trace of a function it has seen); ``chosen(block)`` is
+    told the choice. The memory (arguments + outputs + temporaries, XLA memory
+    analysis) is measured at two blocks and fitted as a + c k; the predicted
+    block is then measured itself, and a shorter one taken if it does not fit.
+    No device limit (CPU): a plain scan. No block fits: MemoryError.
+    """
     state = {}
 
-    def total(args, b):
-        ou.set_tlm_checkpoint_block(b)
-        m = jax.jit(fn).lower(*args).compile().memory_analysis()
-        return m.argument_size_in_bytes + m.output_size_in_bytes + m.temp_size_in_bytes
+    def compiled(args, k):
+        jitted = jax.jit(build(None if k == T else k))
+        program = jitted.lower(*args).compile()
+        m = program.memory_analysis()
+        return jitted, (m.argument_size_in_bytes + m.output_size_in_bytes
+                        + m.temp_size_in_bytes)
+
+    def choose(args):
+        limit = (jax.devices()[0].memory_stats() or {}).get("bytes_limit")
+        divs = [d for d in range(2, T + 1) if T % d == 0] or [T]
+        if not limit:
+            print("[tlm-block] auto: no device memory limit (CPU): plain scan", flush=True)
+            chosen(None)
+            return jax.jit(build(None))
+        room, seen = frac * limit, {}
+
+        def measure(k):
+            if k not in seen:
+                seen[k] = compiled(args, k)
+            return seen[k][1]
+
+        k1, k2 = (min(divs, key=lambda d: abs(d - x)) for x in (4, 24))
+        a, b = (k1, measure(k1)), (k2, measure(k2))
+        left = list(divs)
+        while left:
+            c = (b[1] - a[1]) / max(b[0] - a[0], 1)
+            fit = [d for d in left if seen.get(d, (0, a[1] + c * (d - a[0])))[1] <= room]
+            if not fit:
+                break
+            k = max(fit)
+            if measure(k) <= room:
+                sizes = ", ".join(f"{seen[d][1] / 1e9:.2f} GB at {d}" for d in sorted(seen))
+                print(f"[tlm-block] auto: block {k} of {T} steps (measured {sizes}; limit {frac:.0%} of {limit / 1e9:.1f} GB)", flush=True)
+                chosen(None if k == T else k)
+                return seen[k][0]
+            left = [d for d in left if d < k]
+            if k > a[0]:
+                b = (k, seen[k][1])    # the line through the shortest block and the one that did not fit
+        d = min(seen)
+        raise MemoryError(f"[tlm-block] auto: no checkpoint block fits: {seen[d][1] / 1e9:.1f} GB at {d} steps, above {frac:.0%} of {limit / 1e9:.1f} GB")
 
     def call(*args):
         if "jit" not in state:
-            stats = jax.devices()[0].memory_stats() or {}
-            limit = stats.get("bytes_limit")
-            divs = [d for d in range(2, T + 1) if T % d == 0]
-            if not limit:
-                ou.set_tlm_checkpoint_block(None)
-                print("[tlm-block] auto: no device memory limit (CPU): plain scan", flush=True)
-            else:
-                k1, k2 = min(divs, key=lambda d: abs(d - 4)), min(divs, key=lambda d: abs(d - 24))
-                m1, m2 = total(args, k1), total(args, k2)
-                c = (m2 - m1) / max(k2 - k1, 1)
-                a = m1 - c * k1
-                fit = [d for d in divs if a + c * d <= frac * limit]
-                if not fit:
-                    raise MemoryError(f"[tlm-block] auto: even a block of {divs[0]} steps needs {(a + c * divs[0]) / 1e9:.1f} GB, above {frac:.0%} of {limit / 1e9:.1f} GB")
-                k = max(fit)
-                ou.set_tlm_checkpoint_block(None if k == T else k)
-                print(f"[tlm-block] auto: block {k} of {T} steps (measured {m1 / 1e9:.2f} GB at {k1}, {m2 / 1e9:.2f} GB at {k2}; predicted {(a + c * k) / 1e9:.2f} GB, "
-                      f"limit {frac:.0%} of {limit / 1e9:.1f} GB)", flush=True)
-            state["jit"] = jax.jit(fn)
+            state["jit"] = choose(args)
             if os.environ.get("DABENCH_REPORT_CONSTS"):
-                _report_memory(state["jit"], args)
+                report_memory(state["jit"], args)
         return state["jit"](*args)
 
     return call
-

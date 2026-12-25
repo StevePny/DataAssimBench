@@ -21,27 +21,22 @@ def _setup(T=12, D=5):
     return traj, tlm, jnp.asarray(rng.normal(size=D)), jnp.asarray(rng.normal(size=(T, D)))
 
 
-def _cost(traj, tlm, dx0, deta):
-    return jnp.sum(window_tlm_rollout_forced(tlm, traj, dx0, deta) ** 2) + jnp.sum(ou.window_tlm_rollout(tlm, traj, dx0) ** 3)
+def _cost(traj, tlm, dx0, deta, block=None):
+    return jnp.sum(window_tlm_rollout_forced(tlm, traj, dx0, deta, block=block) ** 2) + jnp.sum(ou.window_tlm_rollout(tlm, traj, dx0, block=block) ** 3)
 
 
 def test_blocked_scan_matches_plain():
     traj, tlm, dx0, deta = _setup()
-    try:
-        ou.set_tlm_checkpoint_block(None)
-        v0, g0 = jax.value_and_grad(_cost, argnums=(2, 3))(traj, tlm, dx0, deta)
-        for b in (4, 5, 12, 50):  # 5: largest divisor of 12 below it is 4; 50: plain
-            ou.set_tlm_checkpoint_block(b)
-            v1, g1 = jax.value_and_grad(_cost, argnums=(2, 3))(traj, tlm, dx0, deta)
-            np.testing.assert_allclose(v1, v0, rtol=1e-12)
-            for a, c in zip(g1, g0):
-                np.testing.assert_allclose(a, c, rtol=1e-10, atol=1e-12)
-    finally:
-        ou.set_tlm_checkpoint_block(None)
+    v0, g0 = jax.value_and_grad(_cost, argnums=(2, 3))(traj, tlm, dx0, deta)
+    for b in (4, 5, 12, 50):  # 5: largest divisor of 12 below it is 4; 50: plain
+        v1, g1 = jax.value_and_grad(_cost, argnums=(2, 3))(traj, tlm, dx0, deta, b)
+        np.testing.assert_allclose(v1, v0, rtol=1e-12)
+        for a, c in zip(g1, g0):
+            np.testing.assert_allclose(a, c, rtol=1e-10, atol=1e-12)
 
 
 def test_obs_in_scan_selects_due_observations_and_refuses_overflow():
-    """OceanCurrentsML, 18 Nov 2026: the in-scan observation evaluates only the observations due at each step (a table of OBS_PER_STEP_MAX); it equals the gather from the stacked
+    """OceanCurrentsML, 18 Nov 2026: the in-scan observation evaluates only the observations due at each step (a table of obs_per_step_max); it equals the gather from the stacked
     trajectory, and a step with more observation times than the table gives NaN (never silently drops one)."""
     from dabench.dacycler import _var4d_weak_utils as wu
     traj, tlm, dx0, deta = _setup()
@@ -49,10 +44,9 @@ def test_obs_in_scan_selects_due_observations_and_refuses_overflow():
     Hs = jnp.asarray(np.random.default_rng(1).normal(size=(5, 3, D)))
     owi = jnp.asarray([0, 3, 3, 7, 12])
     ref = jnp.stack([Hs[i] @ window_tlm_rollout_forced(tlm, traj, dx0, deta)[int(owi[i])] for i in range(5)])
-    try:
-        wu.set_obs_per_step_max(2)
-        np.testing.assert_allclose(wu.window_tlm_obs_forced(tlm, traj, dx0, deta, Hs, owi), ref, rtol=1e-12, atol=1e-12)
-        wu.set_obs_per_step_max(1)
-        assert np.isnan(np.asarray(wu.window_tlm_obs_forced(tlm, traj, dx0, deta, Hs, owi))).all()
-    finally:
-        wu.set_obs_per_step_max(1)
+    run = lambda most, dx0=dx0, **kw: wu.window_tlm_obs_forced(tlm, traj, dx0, deta, Hs, owi, scan=ou.ScanOptions(obs_in_scan=True, obs_per_step_max=most), **kw)  # noqa: E731
+    np.testing.assert_allclose(run(2), ref, rtol=1e-12, atol=1e-12)
+    assert np.isnan(np.asarray(run(1))).all()
+    assert np.isnan(np.asarray(jax.grad(lambda d: jnp.sum(run(1, d) ** 2))(dx0))).all()  # the gradient too: it was 0, and the solver returned the background
+    mask = jnp.asarray([True, True, False, True, True])  # a padded row next to a real one does not count
+    np.testing.assert_allclose(run(1, obs_time_mask=mask), jnp.where(mask[:, None], ref, 0.0), rtol=1e-12, atol=1e-12)

@@ -86,7 +86,8 @@ def extract_B_factors(
     rng = jax.random.PRNGKey(int(seed))
     Z = jax.random.normal(rng, (E, system_dim), dtype=dtype)
     Y = jax.vmap(apply_M)(Z)                          # (E, D)
-    U_full, s_full, _ = jnp.linalg.svd(Y.T, full_matrices=False)
+    # Y^T Y is a sum over E probes: E times the sample covariance, whose expectation is M M^T
+    U_full, s_full, _ = jnp.linalg.svd(Y.T / jnp.sqrt(E), full_matrices=False)
     return BFactors(U=U_full[:, :K], sigma=s_full[:K],
                     sigma_bg=float(sigma_bg))
 
@@ -200,32 +201,51 @@ def finalize_lowrank_factors(
     return bf, info
 
 
-# Nested checkpointing of the window's tangent-linear scan (OceanCurrentsML, 17 Nov 2026: a 7-day window
-# of a 1/20 deg regional model ran out of GPU memory in the reverse pass, which keeps the linearisation
-# residuals of every step).  ``None`` (default): a plain scan, unchanged.  An integer ``b``: the scan runs as
-# blocks of ``b`` steps with :func:`jax.checkpoint` on each block, so the reverse pass stores the block
-# boundaries and recomputes the steps inside one block at a time (memory ~ T / b + b steps, one more
-# forward pass of the TLM in compute).
-TLM_CHECKPOINT_BLOCK = None
-TLM_CHECKPOINT_AUTO_FRAC = None  # set_tlm_checkpoint_auto(frac): the block chosen per window from its compiled memory (Var4DOperator._compiled_window)
+class ScanOptions(NamedTuple):
+    """Memory options of the window's tangent-linear scan, one set per solver
+    (constructor arguments of :class:`Var4DOperator`).
+
+    Attributes:
+        block: Checkpoint block in model steps, or None (a plain scan). The
+            reverse pass of a plain scan keeps the linearisation of every
+            step; with blocks it keeps the block boundaries and recomputes the
+            steps of one block at a time (memory ~ T / b + b steps, one more
+            forward pass of the TLM).
+        obs_in_scan: Accumulate the observed increments inside the scan
+            instead of gathering them from the stacked increment trajectory
+            (same cost function; no ``(T + 1, D)`` array, and a constant
+            model-error forcing is not broadcast to every step).
+        obs_per_step_max: With ``obs_in_scan``, the most observation times at
+            one model step (a static table size).
+    """
+    block: int | None = None
+    obs_in_scan: bool = False
+    obs_per_step_max: int = 1
 
 
-def set_tlm_checkpoint_auto(frac):
-    """Choose the TLM checkpoint block on the first window call: the largest whose compiled memory is within ``frac`` of the device (``None`` = off)."""
-    global TLM_CHECKPOINT_AUTO_FRAC
-    TLM_CHECKPOINT_AUTO_FRAC = None if not frac else float(frac)
+PLAIN_SCAN = ScanOptions()
 
 
-def set_tlm_checkpoint_block(block):
-    """Set the block length of the checkpointed TLM scan (``None`` = off)."""
-    global TLM_CHECKPOINT_BLOCK
-    TLM_CHECKPOINT_BLOCK = None if not block else int(block)
+def _now_an_argument(name, argument):
+    def refuse(*_, **__):
+        raise RuntimeError(
+            f"{name} was a switch of the whole process and is gone: pass "
+            f"{argument} to the constructor of the solver")
+    return refuse
 
 
-def blocked_scan(f, carry, xs, length):
-    """``jax.lax.scan(f, carry, xs)`` over ``length`` steps, checkpointed in blocks of
-    :data:`TLM_CHECKPOINT_BLOCK` when set (the largest divisor of ``length`` not above it)."""
-    b = TLM_CHECKPOINT_BLOCK
+set_tlm_checkpoint_auto = _now_an_argument(
+    "set_tlm_checkpoint_auto",
+    "tlm_checkpoint_block='auto', window_memory_frac=...")
+set_tlm_checkpoint_block = _now_an_argument(
+    "set_tlm_checkpoint_block", "tlm_checkpoint_block=...")
+
+
+def blocked_scan(f, carry, xs, length, block=None):
+    """``jax.lax.scan(f, carry, xs)`` over ``length`` steps, checkpointed in
+    blocks of ``block`` steps when given (the largest divisor of ``length`` not
+    above it)."""
+    b = block
     if not b or b >= length:
         return jax.lax.scan(f, carry, xs)
     b = max(d for d in range(1, b + 1) if length % d == 0)
@@ -235,10 +255,10 @@ def blocked_scan(f, carry, xs, length):
     xs_b = jax.tree_util.tree_map(lambda a: a.reshape((nb, b) + a.shape[1:]), xs)
 
     @jax.checkpoint
-    def block(c, xb):
+    def one_block(c, xb):
         return jax.lax.scan(f, c, xb)
 
-    carry, ys = jax.lax.scan(block, carry, xs_b)
+    carry, ys = jax.lax.scan(one_block, carry, xs_b)
     ys = jax.tree_util.tree_map(lambda a: a.reshape((length,) + a.shape[2:]), ys)
     return carry, ys
 
@@ -248,6 +268,7 @@ def window_tlm_rollout(
         x_traj: ArrayLike,
         dx0: ArrayLike,
         aux: tuple | None = None,
+        block: int | None = None,
         ) -> jax.Array:
     """Propagate an increment along a fixed background trajectory.
 
@@ -266,6 +287,7 @@ def window_tlm_rollout(
             :meth:`Var4DOperator.cycle` ``model_inputs``); the TLM is then
             called as ``tlm_op(x_t, dx_t, t_k, u_k)``.  ``None`` (default):
             the two-argument form, unchanged.
+        block: Checkpoint block (:class:`ScanOptions`).
     """
     T = x_traj.shape[0] - 1
     if aux is not None:
@@ -274,7 +296,7 @@ def window_tlm_rollout(
             dx_next = tlm_op(x_t, dx_t, t_k, u_k)
             return dx_next, dx_next
 
-        _, dx_tail = blocked_scan(step_aux, dx0, (x_traj[:T], aux), T)
+        _, dx_tail = blocked_scan(step_aux, dx0, (x_traj[:T], aux), T, block)
         return jnp.concatenate([dx0[None, :], dx_tail], axis=0)
 
     def step(dx_t: ArrayLike, x_t: ArrayLike
@@ -282,7 +304,7 @@ def window_tlm_rollout(
         dx_next = tlm_op(x_t, dx_t)
         return dx_next, dx_next
 
-    _, dx_tail = blocked_scan(step, dx0, x_traj[:T], T)
+    _, dx_tail = blocked_scan(step, dx0, x_traj[:T], T, block)
     return jnp.concatenate([dx0[None, :], dx_tail], axis=0)
 
 
@@ -298,6 +320,7 @@ def quadratic_cost(
         R_inv_diag: ArrayLike,
         apply_B_half: Callable[[ArrayLike], ArrayLike],
         aux: tuple | None = None,
+        scan: ScanOptions = PLAIN_SCAN,
         ) -> jax.Array:
     """Incremental 4D-Var cost in CVT v-space.
 
@@ -347,6 +370,7 @@ def quadratic_cost(
             :func:`build_B_half`.
         aux: Optional ``(times, inputs)`` per model step, passed to the
             TLM (see :func:`window_tlm_rollout`).
+        scan: Memory options of the TLM scan (:class:`ScanOptions`).
 
     Returns:
         Scalar cost ``J(delta_v)``. Gradient w.r.t. ``delta_v`` is
@@ -357,16 +381,16 @@ def quadratic_cost(
     J_b = 0.5 * jnp.sum(v_full * v_full)
     dx0 = apply_B_half(delta_v)
     from dabench.dacycler import _var4d_weak_utils as _wu  # (lazy: the weak utils import this module)
-    if _wu.OBS_IN_SCAN:  # OceanCurrentsML, 19 Dec 2026: the strong constraint uses the in-scan observation too (the forced scan with one zero forcing row, which adds
+    if scan.obs_in_scan:  # OceanCurrentsML, 19 Dec 2026: the strong constraint uses the in-scan observation too (the forced scan with one zero forcing row, which adds
         # exactly 0): without it the strong window stacked the (T + 1, D) increment trajectory and its cotangent and needed ~2x the weak window's memory
         # (North Sea 1.17 vs .62 GB; North Atlantic > 16 GB vs 9.1 GB, MemoryError at block 2)
-        Hdx = _wu.window_tlm_obs_forced(tlm_op, x_b_traj, dx0, jnp.zeros((1,) + dx0.shape, dx0.dtype), Hs, obs_window_indices, aux=aux)
+        Hdx = _wu.window_tlm_obs_forced(tlm_op, x_b_traj, dx0, jnp.zeros((1,) + dx0.shape, dx0.dtype), Hs, obs_window_indices, aux=aux,
+                                        obs_time_mask=obs_time_mask, scan=scan)
         resid = Hdx - innovations
         w = jnp.broadcast_to(R_inv_diag, resid.shape)
         per_i = 0.5 * jnp.sum(w * resid * resid, axis=-1)
         return J_b + jnp.sum(jnp.where(obs_time_mask, per_i, 0.0))
-    dx_traj = (window_tlm_rollout(tlm_op, x_b_traj, dx0) if aux is None
-               else window_tlm_rollout(tlm_op, x_b_traj, dx0, aux=aux))
+    dx_traj = window_tlm_rollout(tlm_op, x_b_traj, dx0, aux=aux, block=scan.block)
 
     def obs_term(i: ArrayLike) -> jax.Array:
         j = obs_window_indices[i]

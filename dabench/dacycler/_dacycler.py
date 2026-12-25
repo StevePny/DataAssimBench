@@ -1,5 +1,6 @@
 """Base class for Data Assimilation Cycler object (DACycler)"""
 
+import warnings
 import numpy as np
 import jax.numpy as jnp
 import jax
@@ -34,6 +35,7 @@ class DACycler():
             (allows for more complex observation operator). Default is None.
     """
     _in_4d: bool = False
+    boundary_obs: str = "both"  # an observation between two windows of one cycle() call: both windows, or the "earlier" one only (Var4DOperator)
     _uses_ensemble: bool = False
     # 3D-FGAT opt-in (First Guess at Appropriate Time).  When True on a 3D
     # (``_in_4d=False``) ensemble/var cycler, the analysis gathers observations
@@ -233,8 +235,8 @@ class DACycler():
 
         cur_obs_vals = jnp.array(self._obs_vector[self._observed_vars].to_stacked_array('system',['time']).data).at[filtered_idx].get()
         cur_obs_times = jnp.array(self._obs_vector.time.data).at[filtered_idx].get()
-        cur_obs_loc_indices = jnp.array(self._obs_vector.system_index.data).at[:, filtered_idx].get().reshape(filtered_idx.shape[0], -1)
-        cur_obs_loc_mask = jnp.array(self._obs_loc_masks).at[:, filtered_idx].get().astype(bool).reshape(filtered_idx.shape[0], -1)
+        cur_obs_loc_indices = dac_utils._time_first(jnp.array(self._obs_vector.system_index.data).at[:, filtered_idx].get())
+        cur_obs_loc_mask = dac_utils._time_first(jnp.array(self._obs_loc_masks).at[:, filtered_idx].get().astype(bool))
 
         # Calculate obs window indices: closest model timesteps that match obs
         obs_window_indices =jnp.array([
@@ -324,6 +326,11 @@ class DACycler():
                 analysis_time_in_window = 0
             else:
                 analysis_time_in_window = self.analysis_window/2
+        if self._in_4d and analysis_time_in_window != 0:
+            raise ValueError(
+                f"analysis_time_in_window={analysis_time_in_window}: a 4D cycler "
+                "analyses the window start (0); its trajectory starts there, so "
+                "earlier observations would be compared with the wrong time")
 
         # Steps per window + 1 to include start
         self.steps_per_window = round(analysis_window/self.delta_t) + 1
@@ -332,9 +339,14 @@ class DACycler():
         # Time offset from middle of time window, for gathering observations
         _time_offset = (analysis_window/2) - analysis_time_in_window
 
+        # Observation times relative to the start, in double precision on the
+        # host: float32 cannot resolve the steps of a large start time
+        rel_times = np.asarray(obs_vector.time.values, dtype=float) - float(start_time)
+        if rel_times.size == 0:
+            raise ValueError("obs_vector has no observation time at all")
         # Set up for jax.lax.scan, which is very fast
         all_times = dac_utils._get_all_times(
-            start_time,
+            0.0,
             analysis_window,
             n_cycles)
 
@@ -344,12 +356,20 @@ class DACycler():
         self._model_timesteps = jnp.arange(self.steps_per_window)*self.delta_t
         # Get the obs vectors for each analysis window
         all_filtered_idx = dac_utils._get_obs_indices(
-            obs_times=jnp.array(obs_vector.time.values),
+            obs_times=jnp.array(rel_times),
             analysis_times=all_times+_time_offset,
             start_inclusive=True,
             end_inclusive=_forward_window,
             analysis_window=analysis_window
         )
+        if self.boundary_obs == "earlier":
+            all_filtered_idx = [
+                idx if c == 0 else np.asarray(idx)[~np.isclose(
+                    rel_times[np.asarray(idx)], c * analysis_window, rtol=0)]
+                for c, idx in enumerate(all_filtered_idx)]
+        empty = [c for c, idx in enumerate(all_filtered_idx) if len(idx) == 0]
+        if empty and self._in_4d:
+            warnings.warn(f"no observation in window(s) {empty} of this cycle() call: the analysis there is the background", stacklevel=3)
         input_state = input_state.assign(_cur_time=start_time)
 
         all_filtered_padded = dac_utils._pad_time_indices(all_filtered_idx, add_one=True)
@@ -516,6 +536,11 @@ class DACycler():
             analysis_window, analysis_time_in_window)
 
         if self._in_4d:
+            t_end = float(start_time) + n_cycles * float(analysis_window)
+            if np.spacing(np.asarray(abs(t_end), dtype=jnp.result_type(float))) > self.delta_t / 2:
+                raise ValueError(
+                    f"model time {t_end:g} in single precision cannot resolve steps of "
+                    f"{self.delta_t:g}: use times nearer 0, float64 or compile_once=True")
             _fn = self._cycle_and_forecast_4d
         elif self._fgat:
             _fn = self._cycle_and_forecast_fgat

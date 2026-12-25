@@ -108,6 +108,10 @@ class Var4DBackprop(dacycler.DACycler):
                  **kwargs
                  ):
 
+        if h is not None:
+            raise NotImplementedError(
+                "Var4DBackprop takes a matrix H only; for a function h use "
+                "Var4DOperator with cycle(compile_once=True)")
         self.num_iters = num_iters
         self.learning_rate = learning_rate
         self.lr_decay = lr_decay
@@ -135,11 +139,8 @@ class Var4DBackprop(dacycler.DACycler):
         Hs = jnp.zeros((obs_loc_indices.shape[0], obs_loc_indices.shape[1],
                         self.system_dim),
                        dtype=int)
-        for i in range(Hs.shape[0]):
-            Hs = Hs.at[i, jnp.arange(Hs.shape[1]), obs_loc_indices
-                       ].set(1)
-
-        return Hs
+        return Hs.at[jnp.arange(Hs.shape[0])[:, None],
+                     jnp.arange(Hs.shape[1])[None], obs_loc_indices].set(1)
 
     def _calc_default_R(self,
                         obs_values: ArrayLike,
@@ -299,18 +300,15 @@ class Var4DBackprop(dacycler.DACycler):
                      ) -> XarrayDatasetLike:
         if H is None and h is None:
             if self.H is None:
-                if self.h is None:
-                    H = self._calc_default_H(obs_loc_indices)
-                    # Apply obs loc mask
-                    # NOTE: nonstationary observer case runs MUCH slower. Not sure why
-                    # Ideally, this conditional would not be necessary, but this is a
-                    # workaround to prevent slowing down stationary observer case.
-                    Hs = jax.lax.cond(
-                        self._obs_vector.stationary_observers,
-                        lambda: H,
-                        lambda: (obs_loc_mask[:, :, jnp.newaxis] * H))
-                else:
-                    h = self.h
+                H = self._calc_default_H(obs_loc_indices)
+                # Apply obs loc mask
+                # NOTE: nonstationary observer case runs MUCH slower. Not sure why
+                # Ideally, this conditional would not be necessary, but this is a
+                # workaround to prevent slowing down stationary observer case.
+                Hs = jax.lax.cond(
+                    self._obs_vector.stationary_observers,
+                    lambda: H,
+                    lambda: (obs_loc_mask[:, :, jnp.newaxis] * H))
             else:
                 # Assumes self.H is for a single timestep
                 H = self.H[jnp.newaxis]

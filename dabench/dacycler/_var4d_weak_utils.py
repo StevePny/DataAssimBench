@@ -26,7 +26,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dabench.dacycler._var4d_operator_utils import BFactors, blocked_scan, build_B_half
+from dabench.dacycler._var4d_operator_utils import (PLAIN_SCAN, BFactors, ScanOptions, _now_an_argument,
+                                                    blocked_scan, build_B_half)
 
 
 # For typing
@@ -165,6 +166,7 @@ def window_tlm_rollout_forced(
         dx0: ArrayLike,
         deta_seq: ArrayLike,
         aux: tuple | None = None,
+        block: int | None = None,
         ) -> jax.Array:
     """Forced TLM rollout ``dx_{k+1} = M_k dx_k + deta_k``.
 
@@ -179,7 +181,7 @@ def window_tlm_rollout_forced(
             dx_next = tlm_op(x_t, dx_t, t_k, u_k) + deta_t
             return dx_next, dx_next
 
-        _, dx_tail = blocked_scan(step_aux, dx0, (x_traj[:T], deta_seq, aux), T)
+        _, dx_tail = blocked_scan(step_aux, dx0, (x_traj[:T], deta_seq, aux), T, block)
         return jnp.concatenate([dx0[None, :], dx_tail], axis=0)
 
     def step(dx_t, inp):
@@ -187,7 +189,7 @@ def window_tlm_rollout_forced(
         dx_next = tlm_op(x_t, dx_t) + deta_t
         return dx_next, dx_next
 
-    _, dx_tail = blocked_scan(step, dx0, (x_traj[:T], deta_seq), T)
+    _, dx_tail = blocked_scan(step, dx0, (x_traj[:T], deta_seq), T, block)
     return jnp.concatenate([dx0[None, :], dx_tail], axis=0)
 
 
@@ -206,6 +208,7 @@ def quadratic_cost_wc(
         apply_B_half: Callable[[ArrayLike], ArrayLike],
         apply_Q_half: Callable[[ArrayLike], ArrayLike],
         aux: tuple | None = None,
+        scan: ScanOptions = PLAIN_SCAN,
         ) -> jax.Array:
     """Incremental weak-constraint 4D-Var cost in CVT space.
 
@@ -229,16 +232,15 @@ def quadratic_cost_wc(
     T = x_l_traj.shape[0] - 1
     dx0 = apply_B_half(delta_v)
     deta_rows = jax.vmap(apply_Q_half)(delta_chi)
-    if OBS_IN_SCAN:  # the observed values accumulated inside the TLM scan: no (T + 1, D) increment trajectory, constant forcing not broadcast (same cost)
-        Hdx = window_tlm_obs_forced(tlm_op, x_l_traj, dx0, deta_rows, Hs, obs_window_indices, aux=aux)
+    if scan.obs_in_scan:  # the observed values accumulated inside the TLM scan: no (T + 1, D) increment trajectory, constant forcing not broadcast (same cost)
+        Hdx = window_tlm_obs_forced(tlm_op, x_l_traj, dx0, deta_rows, Hs, obs_window_indices, aux=aux,
+                                    obs_time_mask=obs_time_mask, scan=scan)
         resid = Hdx - innovations
         w = jnp.broadcast_to(R_inv_diag, resid.shape)
         per_i = 0.5 * jnp.sum(w * resid * resid, axis=-1)
         return J_b + J_q + jnp.sum(jnp.where(obs_time_mask, per_i, 0.0))
     deta = expand_eta(deta_rows, T)
-    dx_traj = (window_tlm_rollout_forced(tlm_op, x_l_traj, dx0, deta)
-               if aux is None else
-               window_tlm_rollout_forced(tlm_op, x_l_traj, dx0, deta, aux=aux))
+    dx_traj = window_tlm_rollout_forced(tlm_op, x_l_traj, dx0, deta, aux=aux, block=scan.block)
 
     def obs_term(i: ArrayLike) -> jax.Array:
         j = obs_window_indices[i]
@@ -250,37 +252,22 @@ def quadratic_cost_wc(
     J_o = jnp.sum(jnp.where(obs_time_mask, per_i, 0.0))
     return J_b + J_q + J_o
 
-# OceanCurrentsML (18 Nov 2026): a 1/20 deg window (1.09M state, 168 steps) needed 15.5 GB of temporaries, about 21 arrays of
-# (T, D): the stacked increment trajectories of the TLM scan (forward values and their cotangents) and the constant model-error
-# forcing broadcast to every step. With OBS_IN_SCAN the scan carries the increment and the observed values H_i dx_{j(i)} instead
-# (n_obs x obs_dim), and a single-row forcing enters the step as a constant. Same cost function (summation order aside).
-OBS_IN_SCAN = False
+
+set_obs_in_scan = _now_an_argument("set_obs_in_scan", "obs_in_scan=...")
+set_obs_per_step_max = _now_an_argument("set_obs_per_step_max", "obs_per_step_max=...")
 
 
-OBS_PER_STEP_MAX = 1
-
-
-def set_obs_per_step_max(m):
-    """Most observation times mapped to one model step (static table size of the in-scan observation; a window exceeding it gives NaN)."""
-    global OBS_PER_STEP_MAX
-    OBS_PER_STEP_MAX = int(m)
-
-
-def set_obs_in_scan(on):
-    """Accumulate the observed increments inside the TLM scan (``True``) or gather them from the stacked trajectory (``False``, default)."""
-    global OBS_IN_SCAN
-    OBS_IN_SCAN = bool(on)
-
-
-def window_tlm_obs_forced(tlm_op, x_traj, dx0, deta_rows, Hs, obs_window_indices, aux=None):
+def window_tlm_obs_forced(tlm_op, x_traj, dx0, deta_rows, Hs, obs_window_indices, aux=None, obs_time_mask=None, scan=ScanOptions(obs_in_scan=True)):
     """``H_i dx_{j(i)}`` for every observation ``i`` (shape ``(n_obs, obs_dim)``) of the forced TLM recursion
     ``dx_{k+1} = M_k dx_k + deta_k`` (:func:`window_tlm_rollout_forced`), accumulated in the scan carry: at step ``k`` every
-    observation with ``j(i) = k`` takes ``H_i dx_k``. ``deta_rows``: ``(1, D)`` (constant, not broadcast) or ``(T, D)``."""
+    observation with ``j(i) = k`` takes ``H_i dx_k``. ``deta_rows``: ``(1, D)`` (constant, not broadcast) or ``(T, D)``. Rows off in ``obs_time_mask`` (padding)
+    give 0. More observation times at one step than ``scan.obs_per_step_max`` give NaN, in the value and in the gradient; the solvers refuse
+    such a window before it starts (:func:`check_obs_steps`)."""
     T = x_traj.shape[0] - 1
     n_obs = obs_window_indices.shape[0]
     const = deta_rows.shape[0] == 1
-    M = int(OBS_PER_STEP_MAX)  # observations evaluated per step: only those due at the step (18 Nov 2026: evaluating all n_obs at every step made the 1/20 window 2-3x slower)
-    owi = obs_window_indices
+    M = int(scan.obs_per_step_max)  # observations evaluated per step: only those due at the step (18 Nov 2026: evaluating all n_obs at every step made the 1/20 window 2-3x slower)
+    owi = obs_window_indices if obs_time_mask is None else jnp.where(jnp.asarray(obs_time_mask, bool), obs_window_indices, T + 1)  # T + 1: at no step
 
     def observe(Y, dx, k):
         sel = jnp.nonzero(owi == k, size=M, fill_value=0)[0]
@@ -289,7 +276,7 @@ def window_tlm_obs_forced(tlm_op, x_traj, dx0, deta_rows, Hs, obs_window_indices
         return Y.at[sel].add(jnp.where(ok, vals, 0.0))
 
     Y0 = observe(jnp.zeros((n_obs,) + tuple(jax.eval_shape(lambda: Hs[0] @ dx0).shape), dx0.dtype), dx0, 0)
-    over = jnp.max(jnp.bincount(owi, length=T + 1)) > M  # more observation times at one step than OBS_PER_STEP_MAX: poison the result (fails loudly, never silently drops observations)
+    over = jnp.max(jnp.bincount(owi, length=T + 2)[:T + 1]) > M
 
     def body(carry, inp):
         dx, Y = carry
@@ -305,5 +292,12 @@ def window_tlm_obs_forced(tlm_op, x_traj, dx0, deta_rows, Hs, obs_window_indices
     ks = jnp.arange(T)
     d_xs = jnp.zeros((T, 0), dx0.dtype) if const else deta_rows
     xs = (ks, x_traj[:T], d_xs) + ((aux,) if aux is not None else ())
-    (_, Y), _ = blocked_scan(body, (dx0, Y0), xs, T)
-    return jnp.where(over, jnp.nan, Y)
+    (_, Y), _ = blocked_scan(body, (dx0, Y0), xs, T, scan.block)
+    return Y * jnp.where(over, jnp.nan, 1.0).astype(Y.dtype)  # a product: the derivative is NaN too (a jnp.where has derivative 0: the solver then returned the background)
+
+
+def check_obs_steps(steps, time_mask, at_most, why):
+    """Stop when more than ``at_most`` observation times of a window fall on one model step (host arrays: the step and the mask of every row)."""
+    n = np.bincount(np.asarray(steps)[np.asarray(time_mask, bool)], minlength=1)
+    if n.max() > at_most:
+        raise ValueError(f"{int(n.max())} observation times of this window fall on model step {int(n.argmax())}, at most {int(at_most)} can be used: {why}")

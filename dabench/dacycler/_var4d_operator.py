@@ -2,6 +2,7 @@
 
 import inspect
 import os
+import warnings
 from functools import partial
 from typing import Callable
 
@@ -16,19 +17,21 @@ from dabench import dacycler
 import dabench.dacycler._utils as dac_utils
 from dabench.dacycler._per_time_h import (LinearObsOperator,
                                           make_per_time_H, as_dtype,
+                                          check_uncorrelated, drop_missing,
                                           is_function_operator,
                                           r_inv_diagonal)
 from dabench.model import Model
 from dabench.dacycler._var4d_operator_utils import (
     BFactors,
+    ScanOptions,
     build_B_half,
     extract_B_factors,
     pcg_lanczos_solve,
     quadratic_cost,
     window_tlm_rollout,
     )
-from dabench.dacycler._var4d_weak_utils import model_rollout
-from dabench.dacycler._var4d_window_memory import _auto_block, _report_consts
+from dabench.dacycler._var4d_weak_utils import check_obs_steps, model_rollout
+from dabench.dacycler._var4d_window_memory import auto_block, report_consts
 
 
 # For typing
@@ -133,10 +136,26 @@ class Var4DOperator(dacycler.DACycler):
         steps_per_window: Number of timesteps per analysis window.
         obs_window_indices: Trajectory step for each obs in the
             analysis window.
-        refresh_B_each_outer: When True, rebuild ``B^(1/2)`` from a
-            fresh RSVD at every outer iteration (default False —
-            holds ``B`` fixed so Ritz diagnostics are comparable
-            across outers).
+        refresh_B_each_outer: Not supported (True is refused): the control
+            ``v`` is accumulated under one ``B^(1/2)``; with another one per
+            outer loop it no longer describes the linearisation state and the
+            outer loops do not converge.
+        health: One line per outer loop with the cost terms, the inner solve
+            and the gradient norm; with ``obs_groups`` a second line with Jo
+            by observation type.
+        tlm_checkpoint_block: Checkpoint the tangent-linear scan in blocks of
+            this many steps (None: plain scan; see
+            :class:`~dabench.dacycler._var4d_operator_utils.ScanOptions`).
+            ``"auto"``: on the first call of the compiled window, the longest
+            block whose measured memory is within ``window_memory_frac`` of the
+            device memory.
+        window_memory_frac: Needed with ``"auto"``.
+        obs_in_scan, obs_per_step_max: See ``ScanOptions``. A window with more
+            observation times at one step is refused.
+        boundary_obs: An observation exactly between two windows of one
+            ``cycle()`` call: ``"both"`` (default) windows assimilate it, or
+            only the ``"earlier"`` one, whose analysis the next background
+            already carries.
     """
     _in_4d: bool = True
     _uses_ensemble: bool = False
@@ -170,6 +189,11 @@ class Var4DOperator(dacycler.DACycler):
                  verbose: bool = False,
                  health: bool = False,
                  obs_groups=None,
+                 tlm_checkpoint_block: int | str | None = None,
+                 window_memory_frac: float | None = None,
+                 obs_in_scan: bool = False,
+                 obs_per_step_max: int = 1,
+                 boundary_obs: str = "both",
                  **kwargs
                  ):
         self.steps_per_window = steps_per_window
@@ -183,11 +207,25 @@ class Var4DOperator(dacycler.DACycler):
         self.B_factors = B_factors
         self.B_half_op = B_half_op
         self.B_half_factory = B_half_factory
-        self._factory_B_half = None
+        self._window_B_half = None      # B^(1/2) of the window being computed, set at its outer loop 0
         self.B_rank = int(B_rank)
         self.B_probes = int(B_probes)
         self.B_floor = float(B_floor)
-        self.refresh_B_each_outer = bool(refresh_B_each_outer)
+        if refresh_B_each_outer:
+            raise NotImplementedError(
+                "refresh_B_each_outer: the accumulated control v belongs to "
+                "one B^(1/2); rebuilding B between outer loops gives an "
+                "analysis that depends on their number")
+        if boundary_obs not in ("both", "earlier"):
+            raise ValueError(f"boundary_obs {boundary_obs!r}: 'both' or 'earlier'")
+        self.boundary_obs = boundary_obs
+        auto = tlm_checkpoint_block == "auto"
+        if auto and not window_memory_frac:
+            raise ValueError("tlm_checkpoint_block='auto' needs window_memory_frac")
+        self._auto_frac = float(window_memory_frac) if auto else None
+        self._scan = ScanOptions(
+            None if auto or not tlm_checkpoint_block else int(tlm_checkpoint_block),
+            bool(obs_in_scan), int(obs_per_step_max))
         self.lm_lambda = float(lm_lambda)
         self.lm_relative = bool(lm_relative)
         self.lm_power_iters = int(lm_power_iters)
@@ -198,6 +236,8 @@ class Var4DOperator(dacycler.DACycler):
         # (name, first, stop) column ranges of the observation vector: with health, Jo and the observation count of each group on a second line
         self.obs_groups = tuple((str(n), int(a), int(b)) for n, a, b in (obs_groups or ()))
 
+        if R is not None and np.ndim(R) == 2:
+            check_uncorrelated(R)
         if H is not None and not is_function_operator(H):
             H = jnp.array(H)
 
@@ -220,10 +260,8 @@ class Var4DOperator(dacycler.DACycler):
         Hs = jnp.zeros((obs_loc_indices.shape[0], obs_loc_indices.shape[1],
                         self.system_dim),
                        dtype=jnp.float32)
-        for i in range(Hs.shape[0]):
-            Hs = Hs.at[i, jnp.arange(Hs.shape[1]), obs_loc_indices
-                       ].set(1.0)
-        return Hs
+        return Hs.at[jnp.arange(Hs.shape[0])[:, None],
+                     jnp.arange(Hs.shape[1])[None], obs_loc_indices].set(1.0)
 
     def _calc_default_R(self,
                         obs_values: ArrayLike,
@@ -302,6 +340,7 @@ class Var4DOperator(dacycler.DACycler):
                     obs_time_mask=obs_time_mask,
                     R_inv_diag=R_inv_diag,
                     apply_B_half=apply_B_half,
+                    scan=self._scan,
                     **kw_aux,
                     )
 
@@ -324,42 +363,7 @@ class Var4DOperator(dacycler.DACycler):
                     r=jnp.linalg.norm(go) / jnp.maximum(
                             jnp.linalg.norm(gb), 1e-30))
 
-        # Levenberg-Marquardt damping: replace the Gauss-Newton
-        # normal equation H delta_v = b with (H + lambda I) delta_v = b
-        # to shrink the inner step when H is poorly conditioned or
-        # when subsequent outers would relinearise in a regime where
-        # the TLM is no longer valid.
-        lm = self.lm_lambda
-
-        if self.lm_relative and self.lm_lambda > 0.0:
-            # The full GN Hessian in CVT v-space is (I + S), where S is the
-            # observation-term curvature carrying the (sigma_bg/sigma_obs)^2
-            # prefactor.  Absolute lambda*I damping is a no-op when
-            # ||S|| >> 1, so scale lambda by an estimate of the spectral
-            # radius of S (power iteration on S = full_hvp - I) -- making
-            # lambda a dimensionless lever independent of that prefactor.
-            def S_apply(p: ArrayLike) -> jax.Array:
-                return jax.jvp(grad_J, (dv0,), (p,))[1] - p
-
-            u0 = jax.random.normal(
-                    jax.random.PRNGKey(int(outer_idx)),
-                    dv0.shape, dtype=dv0.dtype)
-            u0 = u0 / jnp.maximum(jnp.linalg.norm(u0), 1e-30)
-
-            def _pi_step(u: ArrayLike, _: None) -> tuple[jax.Array, jax.Array]:
-                w = S_apply(u)
-                nrm = jnp.linalg.norm(w)
-                return w / jnp.maximum(nrm, 1e-30), nrm
-
-            _, rho_hist = jax.lax.scan(
-                    _pi_step, u0, xs=None,
-                    length=max(int(self.lm_power_iters), 1))
-            rho_S = rho_hist[-1]
-            lm = self.lm_lambda * jnp.maximum(rho_S, 1e-30)
-            if self.verbose:
-                jax.debug.print(
-                        "  [lm/outer{o}] relative: rho(S)={r:.3e}  "
-                        "lambda_eff={le:.3e}", o=outer_idx, r=rho_S, le=lm)
+        lm = self._damping(grad_J, dv0, outer_idx)
 
         def hvp_fn(p: ArrayLike) -> jax.Array:
             return jax.jvp(grad_J, (dv0,), (p,))[1] + lm * p
@@ -384,7 +388,79 @@ class Var4DOperator(dacycler.DACycler):
                     "J(dv*)={Js:.3e}  ratio={r:.3e}",
                     outer=outer_idx, J0=J0, Js=J_star,
                     r=J_star / jnp.where(J0 > 0, J0, jnp.ones_like(J0)))
+        if self.health:
+            self._print_health(outer_idx, innovations, R_inv_diag,
+                               obs_time_mask, v_total, J_of_dv(delta_v),
+                               b_rhs, info)
         return delta_v, info
+
+    def _damping(self, grad_J, z0, outer_idx):
+        """Levenberg-Marquardt damping of the inner normal equation,
+        ``(H + lm I) dz = b``: shrinks the inner step when H is poorly
+        conditioned or when the TLM is not valid over a full step.
+
+        With ``lm_relative`` it is ``lm_lambda`` times the spectral radius of
+        the observation term S of ``H = I + S`` (power iteration), which
+        carries the ``(sigma_b / sigma_o)^2`` factor: an absolute damping does
+        nothing when ``||S|| >> 1``. ``z0`` is the zero control increment
+        (``v``, or ``v`` and ``chi`` in the weak constraint)."""
+        if not (self.lm_relative and self.lm_lambda > 0.0):
+            return self.lm_lambda
+
+        def S_apply(p: ArrayLike) -> jax.Array:
+            return jax.jvp(grad_J, (z0,), (p,))[1] - p
+
+        u0 = jax.random.normal(jax.random.PRNGKey(int(outer_idx)),
+                               z0.shape, dtype=z0.dtype)
+        u0 = u0 / jnp.maximum(jnp.linalg.norm(u0), 1e-30)
+
+        def _pi_step(u: ArrayLike, _: None) -> tuple[jax.Array, jax.Array]:
+            w = S_apply(u)
+            nrm = jnp.linalg.norm(w)
+            return w / jnp.maximum(nrm, 1e-30), nrm
+
+        _, rho_hist = jax.lax.scan(_pi_step, u0, xs=None,
+                                   length=max(int(self.lm_power_iters), 1))
+        rho_S = rho_hist[-1]
+        lm = self.lm_lambda * jnp.maximum(rho_S, 1e-30)
+        if self.verbose:
+            jax.debug.print("  [lm/outer{o}] relative: rho(S)={r:.3e}  "
+                            "lambda_eff={le:.3e}", o=outer_idx, r=rho_S, le=lm)
+        return lm
+
+    def _print_health(self, outer_idx, innovations, R_inv_diag, obs_time_mask,
+                      v_total, J_inner, b_rhs, info, chi_total=None):
+        """The ``health`` lines of one outer loop: the nonlinear cost at its
+        iterate, the quadratic model's value ``J_inner`` after the inner solve,
+        and Jo by observation type (``obs_groups``)."""
+        o = int(outer_idx)
+        w = jnp.broadcast_to(R_inv_diag, innovations.shape)
+        act = obs_time_mask[:, None] & (w > 0) & (innovations != 0)  # dense observation vectors: unobserved elements carry a zero innovation, they are not observations
+        jo = jnp.where(act, 0.5 * w * innovations * innovations, 0.0)
+        J_o, n_o = jnp.sum(jo), jnp.sum(act)
+        J_b = 0.5 * jnp.sum(v_total * v_total)
+        J_q = 0.0 if chi_total is None else 0.5 * jnp.sum(chi_total * chi_total)
+        J0 = J_b + J_q + J_o
+        line = ("[4dvar-health] outer {o}: J {J:.4e} = Jb {Jb:.3e} + "
+                + ("" if chi_total is None else "Jq {Jq:.3e} + ")
+                + "Jo {Jo:.3e} (2Jo/p {chi:.3f}, p {p}) | after inner: "
+                "J {J1:.4e} (ratio {r:.3f}) | |grad| {g:.3e} | "
+                "PCG {n} it, converged {c}")
+        vals = dict(o=o, J=J0, Jb=J_b, Jo=J_o,
+                    chi=2 * J_o / jnp.maximum(n_o, 1), p=n_o, J1=J_inner,
+                    r=J_inner / jnp.where(J0 > 0, J0, 1.0),
+                    g=jnp.linalg.norm(b_rhs), n=info["n_iter"],
+                    c=info["converged"],
+                    **({} if chi_total is None else dict(Jq=J_q)))
+        if self.obs_groups:   # in the same print: two prints may come out in either order
+            parts = []
+            for k, (nm, a0, a1) in enumerate(self.obs_groups):
+                vals[f"j{k}"] = jnp.sum(jo[:, a0:a1])
+                vals[f"n{k}"] = jnp.sum(act[:, a0:a1])
+                parts.append(f"{nm} {{j{k}:.3e}} (p {{n{k}}})")
+            line += ("\n[4dvar-health] outer {o}: Jo by type: "
+                     + ", ".join(parts))
+        jax.debug.print(line, **vals)
 
     def _ensure_B_half(self,
                        x_linear: ArrayLike,
@@ -395,30 +471,27 @@ class Var4DOperator(dacycler.DACycler):
 
         Preference order: user-supplied ``B_half_op`` >
         per-cycle ``B_half_factory`` > user-supplied ``B_factors`` >
-        RSVD-built factors from :func:`extract_B_factors`.  The
-        ``B_half_factory`` is invoked at outer 0 of each cycle (rebuilt
-        from the current background ``x_linear``) and cached for the
-        remaining outers; when ``refresh_B_each_outer`` is True the
-        factory / factors are rebuilt every outer instead.
+        RSVD-built factors from :func:`extract_B_factors`.  Whatever depends
+        on the window's background is built at its outer loop 0 and kept for
+        the others, never for the next window or call (it may be a tracer of
+        this one).
         """
         if self.B_half_op is not None:
             return self.B_half_op
-        if self.B_half_factory is not None:
-            if outer_idx == 0 or (self.refresh_B_each_outer and outer_idx > 0):
-                self._factory_B_half = self.B_half_factory(
+        if self.B_half_factory is None and self.B_factors is not None:
+            return build_B_half(self.B_factors)
+        if outer_idx == 0:
+            if self.B_half_factory is not None:
+                self._window_B_half = self.B_half_factory(
                         x_linear, tlm_op, outer_idx)
-            return self._factory_B_half
-        if (self.B_factors is None
-                or (self.refresh_B_each_outer and outer_idx > 0)):
-            apply_M_at_x0 = lambda dx: tlm_op(x_linear, dx)
-            self.B_factors = extract_B_factors(
-                    apply_M_at_x0,
-                    system_dim=int(self.system_dim),
-                    K=self.B_rank, E=self.B_probes,
-                    seed=int(outer_idx),
-                    sigma_bg=self.B_floor,
-                    dtype=x_linear.dtype)
-        return build_B_half(self.B_factors)
+            else:
+                self._window_B_half = build_B_half(extract_B_factors(
+                        lambda dx: tlm_op(x_linear, dx),
+                        system_dim=int(self.system_dim),
+                        K=self.B_rank, E=self.B_probes,
+                        sigma_bg=self.B_floor,
+                        dtype=x_linear.dtype))
+        return self._window_B_half
 
     def _cycle_obsop(self,
                      xb0_ds: XarrayDatasetLike,
@@ -460,6 +533,10 @@ class Var4DOperator(dacycler.DACycler):
                         self.H, obs_values.shape[0], obs_loc_mask,
                         self._obs_vector.stationary_observers)
 
+        if self._auto_frac:
+            raise NotImplementedError(
+                "tlm_checkpoint_block='auto' needs the compiled-window path "
+                "(cycle(compile_once=True))")
         if jnp.ndim(self.obs_error_sd) == 2:
             raise NotImplementedError(
                 "an error per observation (2-D obs_error_sd) needs the "
@@ -468,6 +545,7 @@ class Var4DOperator(dacycler.DACycler):
         # diagonal R stays a vector (a dense (N, N) R OOMs real networks)
         R_inv_diag = r_inv_diagonal(R if R is not None else self.R,
                                     obs_values.shape[-1], self.obs_error_sd)
+        obs_values, R_inv_diag = drop_missing(obs_values, R_inv_diag)
 
         # Cache the original coords / template so we can reattach them
         # to the analysis state at the end.
@@ -540,7 +618,8 @@ class Var4DOperator(dacycler.DACycler):
         y = jnp.asarray(obs_values, dtype).reshape(-1)
         obs_dim = Hs_m.shape[1]
         active = (jnp.repeat(jnp.asarray(obs_time_mask, bool), obs_dim)
-                  & jnp.asarray(obs_loc_mask, bool).reshape(-1))
+                  & jnp.asarray(obs_loc_mask, bool).reshape(-1)
+                  & (R_inv_diag > 0).reshape(-1))
         # R_inv_diag is per-obs-location (obs_dim,); sigma2 = 1/R_inv on active
         # entries, broadcast across the n_times obs slots to the flat obs axis.
         sigma2_loc = jnp.where(R_inv_diag > 0,
@@ -619,8 +698,20 @@ class Var4DOperator(dacycler.DACycler):
                 and self.B_factors is None):
             raise NotImplementedError(
                 "the compiled-window path needs B_half_op, B_half_factory or "
-                "B_factors (the RSVD-built B is stored on the instance inside "
-                "the trace and cannot be reused by later calls)")
+                "B_factors")
+
+    def _obs_steps(self, obs_times: ArrayLike) -> jax.Array:
+        """The model step of each observation time (relative to the window
+        start)."""
+        return jnp.argmin(jnp.abs(obs_times[:, None]
+                                  - self._model_timesteps[None]), axis=1)
+
+    def _obs_times_per_step(self) -> tuple:
+        """The most observation times one model step can take in this solver
+        (None: any number), and why."""
+        if self._scan.obs_in_scan:
+            return self._scan.obs_per_step_max, "obs_per_step_max with obs_in_scan"
+        return None, ""
 
     def _resolve_Hs_inputs(self, obs_values, obs_loc_indices, obs_loc_mask,
                            obs_inputs):
@@ -645,17 +736,14 @@ class Var4DOperator(dacycler.DACycler):
                 self._obs_vector.stationary_observers, obs_inputs=obs_inputs)
 
     def _window_inputs(self, x_b0, obs_vals, obs_loc_indices, obs_loc_mask,
-                       obs_time_mask, obs_times, obs_error_sd, cur_time, u,
+                       obs_time_mask, obs_times, obs_error_sd, times, u,
                        o):
         """One window on flat arrays: ``(x_a, trajectory (S, D))``, the
         trajectory being the forecast from ``x_a`` over the window (its last
         frame is the next background).  Strong constraint; see
         :class:`Var4DOperatorWC` for the forced version."""
         S = int(self.steps_per_window)
-        times = cur_time + jnp.arange(S - 1) * self.delta_t
-        owi = jnp.argmin(jnp.abs(obs_times[:, None]
-                                 - (cur_time + self._model_timesteps)[None]),
-                         axis=1)
+        owi = self._obs_steps(obs_times)
         nonlinear_h = self.H is None and self.h is not None
         if nonlinear_h and o is not None:
             raise ValueError("obs_inputs are for a linear H; a nonlinear h "
@@ -663,7 +751,9 @@ class Var4DOperator(dacycler.DACycler):
         Hs = (None if nonlinear_h else
               self._resolve_Hs_inputs(obs_vals, obs_loc_indices,
                                       obs_loc_mask, o))
-        R_inv_diag = r_inv_diagonal(self.R, obs_vals.shape[-1], obs_error_sd)
+        obs_vals, R_inv_diag = drop_missing(
+                obs_vals,
+                r_inv_diagonal(self.R, obs_vals.shape[-1], obs_error_sd))
         F = self._model_step_inputs()
         aux = (times, u)
         u0 = jax.tree_util.tree_map(lambda a: a[0], u)
@@ -735,16 +825,13 @@ class Var4DOperator(dacycler.DACycler):
                                      model_inputs, obs_inputs)
             _, traj = window(x_b, *args)
             x_b = traj[-1]
-        (obs_vals, loc_idx, loc_mask, time_mask, obs_times, sd, cur_time, u,
+        (obs_vals, loc_idx, loc_mask, time_mask, obs_times, sd, times, u,
          o) = self._window_args(setup, int(cycle), start_time,
                                 analysis_window, model_inputs, obs_inputs)
         x_a, _ = window(x_b, obs_vals, loc_idx, loc_mask, time_mask,
-                        obs_times, sd, cur_time, u, o)
+                        obs_times, sd, times, u, o)
         S = int(self.steps_per_window)
-        times = cur_time + jnp.arange(S - 1) * self.delta_t
-        owi = jnp.argmin(jnp.abs(obs_times[:, None]
-                                 - (cur_time + self._model_timesteps)[None]),
-                         axis=1)
+        owi = self._obs_steps(obs_times)
         Hs = self._resolve_Hs_inputs(obs_vals, loc_idx, loc_mask, o)
         Rinv = r_inv_diagonal(self.R, obs_vals.shape[-1], sd)
         F = self._model_step_inputs()
@@ -763,7 +850,8 @@ class Var4DOperator(dacycler.DACycler):
         Rinv = jnp.broadcast_to(Rinv, d.shape) * mask
 
         def L(v):
-            dxs = window_tlm_rollout(tlm_op, xa_traj, apply_B_half(v), aux=aux)
+            dxs = window_tlm_rollout(tlm_op, xa_traj, apply_B_half(v), aux=aux,
+                                     block=self._scan.block)
             return jax.vmap(lambda i: Hs[i] @ dxs[owi[i]])(jnp.arange(n_obs)) * mask
 
         g = jax.grad(forecast_error)(x_a)
@@ -780,13 +868,30 @@ class Var4DOperator(dacycler.DACycler):
         if getattr(self, "_window_key", None) != key:
             self._window_key = key
             self._window_jit = jax.jit(self._window_inputs)
-            from dabench.dacycler import _var4d_operator_utils as _ou
-            if _ou.TLM_CHECKPOINT_AUTO_FRAC:  # the report (DABENCH_REPORT_CONSTS) needs a jitted function: it runs inside _auto_block after the choice
-                self._window_jit = _auto_block(self._window_inputs, int(self.steps_per_window) - 1, _ou.TLM_CHECKPOINT_AUTO_FRAC)
+            if self._auto_frac:
+                self._window_jit = auto_block(
+                    self._window_with_block, int(self.steps_per_window) - 1,
+                    self._auto_frac, self._set_block)
             elif os.environ.get("DABENCH_REPORT_CONSTS"):
-                self._window_jit = _report_consts(self._window_inputs,
-                                                  self._window_jit)
+                self._window_jit = report_consts(self._window_inputs,
+                                                 self._window_jit)
         return self._window_jit
+
+    def _window_with_block(self, block: int | None) -> Callable:
+        """The window with this checkpoint block, as a new function: jax.jit
+        keeps one trace per function object, so another block needs another
+        object."""
+        def window(*args):
+            before = self._scan
+            self._set_block(block)
+            try:
+                return self._window_inputs(*args)
+            finally:
+                self._scan = before
+        return window
+
+    def _set_block(self, block: int | None) -> None:
+        self._scan = self._scan._replace(block=block)
 
     def reset_compiled(self) -> None:
         """Forget the cached model step and compiled window (call after
@@ -847,10 +952,11 @@ class Var4DOperator(dacycler.DACycler):
     def _window_args(self, setup, c, start_time, analysis_window,
                      model_inputs, obs_inputs):
         """Arguments of the compiled window of cycle ``c`` after the
-        background: observations, locations, masks, times, error, window
-        start time, model inputs and observation-operator inputs."""
-        fp, n_win, n_win_steps = (setup['fp'], setup['n_win'],
-                                  setup['n_win_steps'])
+        background: observations, locations, masks, times (from the window start), error,
+        model time of every step, model inputs and observation-operator
+        inputs. The times are formed here in double precision: in float32 a
+        large start time (seconds since 1970) has a spacing of minutes."""
+        fp, n_win_steps = setup['fp'], setup['n_win_steps']
         dtype = setup['x_b'].dtype
         fi = fp[c] - 1          # -1 on padding (masked), as the scan path
         u = (None if model_inputs is None else jax.tree_util.tree_map(
@@ -859,16 +965,28 @@ class Var4DOperator(dacycler.DACycler):
                 model_inputs))
         o = (None if obs_inputs is None else jax.tree_util.tree_map(
                 lambda a: jnp.asarray(np.asarray(a)[fi]), obs_inputs))
-        cur_time = jnp.asarray(float(start_time) + c * float(analysis_window),
-                               dtype=dtype)
+        t0 = float(start_time) + c * float(analysis_window)
+        obs_times = setup['times_all'][fi] - t0
+        dt = float(self.delta_t)
+        times = t0 + np.arange(n_win_steps) * dt
+        if n_win_steps > 1 and np.any(np.diff(times.astype(dtype)) <= 0):
+            warnings.warn(
+                f"model time {t0:g} in {dtype}: consecutive steps of {dt:g} get "
+                "the same time; a model that depends on t needs times nearer 0 "
+                "or float64", stacklevel=2)
+        most, why = self._obs_times_per_step()
+        if most is not None:
+            steps = np.argmin(np.abs(obs_times[:, None]
+                                     - np.arange(n_win_steps + 1)[None] * dt), axis=1)
+            check_obs_steps(steps, fp[c] > 0, most, why)
         sd_all = setup['sd_all']
         return (jnp.asarray(setup['obs_all'][fi]),
-                jnp.asarray(setup['loc_all'][:, fi].reshape(n_win, -1)),
-                jnp.asarray(setup['mask_all'][:, fi].astype(bool)
-                            .reshape(n_win, -1)),
+                jnp.asarray(dac_utils._time_first(setup['loc_all'][:, fi])),
+                jnp.asarray(dac_utils._time_first(setup['mask_all'][:, fi]).astype(bool)),
                 jnp.asarray(fp[c] > 0),
-                jnp.asarray(setup['times_all'][fi], dtype=dtype),
-                setup['sd'] if sd_all is None else sd_all[fi], cur_time, u, o)
+                jnp.asarray(obs_times, dtype=dtype),
+                setup['sd'] if sd_all is None else sd_all[fi],
+                jnp.asarray(times, dtype=dtype), u, o)
 
     def _cycle_with_inputs(self, input_state, start_time, obs_vector,
                            n_cycles, obs_error_sd, analysis_window,

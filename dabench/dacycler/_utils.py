@@ -111,6 +111,12 @@ def _time_resize(
     return new
 
 
+def _time_first(a: ArrayLike) -> ArrayLike:
+    """``(variable, time, obs)`` as ``(time, variable * obs)``, the order of the observation values (stacked over variable and obs at each time)."""
+    np_ = np if isinstance(a, np.ndarray) else jnp
+    return np_.moveaxis(a, 1, 0).reshape(a.shape[1], -1)
+
+
 def _pad_time_indices(
         obs_indices: ArrayLike,
         add_one: bool = True
@@ -129,7 +135,8 @@ def _pad_time_indices(
             (num_analysis_cycles, max_obs_per_cycle).
     """
     # find longest row length
-    row_length = max(obs_indices, key=len).__len__()
+    # (at least one row, masked: windows without any observation keep the background)
+    row_length = max(1, max(len(row) for row in obs_indices))
     padded_indices = np.array([_time_resize(row, row_length, add_one)
                                for row in obs_indices])
 

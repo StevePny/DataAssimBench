@@ -3,7 +3,6 @@
 from typing import Callable
 
 import jax
-import dabench.dacycler._var4d_weak_utils as _wu
 import jax.numpy as jnp
 import jax.scipy as jscipy
 import numpy as np
@@ -12,7 +11,7 @@ from dabench import _xarray_jax as xj
 
 import dabench.dacycler._utils as dac_utils
 from dabench.dacycler._per_time_h import (make_per_time_H, as_dtype,
-                                          r_inv_diagonal)
+                                          drop_missing, r_inv_diagonal)
 from dabench.dacycler._var4d_operator import Var4DOperator
 from dabench.dacycler._var4d_operator_utils import pcg_lanczos_solve
 from dabench.dacycler._var4d_weak_utils import (
@@ -150,12 +149,13 @@ class Var4DOperatorWC(Var4DOperator):
                     obs_window_indices=obs_window_indices,
                     obs_time_mask=obs_time_mask, R_inv_diag=R_inv_diag,
                     apply_B_half=apply_B_half,
-                    apply_Q_half=self._apply_Q_half, **kw_aux)
+                    apply_Q_half=self._apply_Q_half, scan=self._scan,
+                    **kw_aux)
 
         grad_J = jax.grad(J_of)
         z0 = jnp.zeros(D + chi_total.size, dtype=v_total.dtype)
         b_rhs = -grad_J(z0)
-        lm = self.lm_lambda
+        lm = self._damping(grad_J, z0, outer_idx)
 
         if self.hvp_mode == "gn":
             # The cost is exactly quadratic, so its Hessian is the (Gauss-Newton)
@@ -172,7 +172,8 @@ class Var4DOperatorWC(Var4DOperator):
                         obs_window_indices=obs_window_indices,
                         obs_time_mask=obs_time_mask, R_inv_diag=R_inv_diag,
                         apply_B_half=apply_B_half,
-                        apply_Q_half=self._apply_Q_half, **kw_aux)
+                        apply_Q_half=self._apply_Q_half, scan=self._scan,
+                    **kw_aux)
 
             grad_Jq = jax.grad(J_quad)
 
@@ -187,32 +188,9 @@ class Var4DOperatorWC(Var4DOperator):
                 tol=self.inner_tol, verbose=self.verbose,
                 verbose_tag=f"pcg-wc/outer{int(outer_idx)}")
         if self.health:
-            # nonlinear cost at this outer's iterate (its trajectory x_l_traj) and the quadratic model's value after the inner solve
-            w = jnp.broadcast_to(R_inv_diag, innovations.shape)
-            act = obs_time_mask[:, None] & (w > 0) & (innovations != 0)  # dense observation vectors: unobserved elements carry a zero innovation, they are not observations
-            J_o = 0.5 * jnp.sum(jnp.where(act, w * innovations * innovations, 0.0))
-            n_o = jnp.sum(act)
-            J_b = 0.5 * jnp.sum(v_total * v_total)
-            J_q = 0.5 * jnp.sum(chi_total * chi_total)
-            J0 = J_b + J_q + J_o
-            J1 = J_of(dz)
-            jax.debug.print(
-                    "[4dvar-health] outer {o}: J {J:.4e} = Jb {Jb:.3e} + Jq {Jq:.3e} + Jo {Jo:.3e} "
-                    "(2Jo/p {chi:.3f}, p {p}) | after inner: J {J1:.4e} (ratio {r:.3f}) | "
-                    "|grad| {g:.3e} | PCG {n} it, converged {c}",
-                    o=int(outer_idx), J=J0, Jb=J_b, Jq=J_q, Jo=J_o,
-                    chi=2 * J_o / jnp.maximum(n_o, 1), p=n_o, J1=J1,
-                    r=J1 / jnp.where(J0 > 0, J0, 1.0),
-                    g=jnp.linalg.norm(b_rhs), n=info["n_iter"],
-                    c=info["converged"])
-            if self.obs_groups:  # Jo by observation type (column ranges of the observation vector)
-                parts, vals = [], {}
-                for k, (nm, a0, a1) in enumerate(self.obs_groups):
-                    m_ = act[:, a0:a1]
-                    vals[f"j{k}"] = 0.5 * jnp.sum(jnp.where(m_, (w * innovations * innovations)[:, a0:a1], 0.0))
-                    vals[f"n{k}"] = jnp.sum(m_)
-                    parts.append(f"{nm} {{j{k}:.3e}} (p {{n{k}}})")
-                jax.debug.print("[4dvar-health] outer {o}: Jo by type: " + ", ".join(parts), o=int(outer_idx), **vals)
+            self._print_health(outer_idx, innovations, R_inv_diag,
+                               obs_time_mask, v_total, J_of(dz), b_rhs, info,
+                               chi_total=chi_total)
         return dz[:D], dz[D:].reshape(chi_shape), info
 
     def _cycle_obsop(self,
@@ -234,6 +212,10 @@ class Var4DOperatorWC(Var4DOperator):
                     obs_loc_mask, H=H, h=h, R=R, B=B,
                     obs_window_indices=obs_window_indices)
 
+        if self._auto_frac:
+            raise NotImplementedError(
+                "tlm_checkpoint_block='auto' needs the compiled-window path "
+                "(cycle(compile_once=True))")
         if jnp.ndim(self.obs_error_sd) == 2:
             raise NotImplementedError(
                 "an error per observation (2-D obs_error_sd) needs the "
@@ -243,6 +225,7 @@ class Var4DOperatorWC(Var4DOperator):
                                    obs_loc_mask, H, h, R)
         R_inv_diag = r_inv_diagonal(R, obs_values.shape[-1],
                                     self.obs_error_sd)
+        obs_values, R_inv_diag = drop_missing(obs_values, R_inv_diag)
         owi = jnp.asarray(obs_window_indices)
 
         xb0_xr = (xb0_ds.to_xarray()
@@ -300,7 +283,8 @@ class Var4DOperatorWC(Var4DOperator):
         y = jnp.asarray(obs_values, dtype).reshape(-1)
         obs_dim = Hs_m.shape[1]
         active = (jnp.repeat(jnp.asarray(obs_time_mask, bool), obs_dim)
-                  & jnp.asarray(obs_loc_mask, bool).reshape(-1))
+                  & jnp.asarray(obs_loc_mask, bool).reshape(-1)
+                  & (R_inv_diag > 0).reshape(-1))
         sigma2_loc = jnp.where(R_inv_diag > 0,
                                1.0 / jnp.where(R_inv_diag > 0, R_inv_diag,
                                                jnp.ones_like(R_inv_diag)),
@@ -356,17 +340,16 @@ class Var4DOperatorWC(Var4DOperator):
                                      model_inputs, obs_inputs)
             _, traj = window(x_b, *args)
             x_b = traj[-1]
-        (obs_vals, loc_idx, loc_mask, time_mask, obs_times, sd, cur_time, u,
+        (obs_vals, loc_idx, loc_mask, time_mask, obs_times, sd, times, u,
          o) = self._window_args(setup, int(cycle), start_time,
                                 analysis_window, model_inputs, obs_inputs)
         S = int(self.steps_per_window)
         T = S - 1
-        times = cur_time + jnp.arange(T) * self.delta_t
-        owi = jnp.argmin(jnp.abs(obs_times[:, None]
-                                 - (cur_time + self._model_timesteps)[None]),
-                         axis=1)
+        owi = self._obs_steps(obs_times)
         Hs = self._resolve_Hs_inputs(obs_vals, loc_idx, loc_mask, o)
-        Rinv = r_inv_diagonal(self.R, obs_vals.shape[-1], sd)
+        observed = jnp.isfinite(obs_vals)
+        obs_vals, Rinv = drop_missing(
+                obs_vals, r_inv_diagonal(self.R, obs_vals.shape[-1], sd))
         F = self._model_step_inputs()
         aux = (times, u)
         u0 = jax.tree_util.tree_map(lambda a: a[0], u)
@@ -391,8 +374,7 @@ class Var4DOperatorWC(Var4DOperator):
             dv, dchi, _ = self._innerloop_4d_wc(
                     x_l_traj, v_total, chi_total, tlm_op, apply_B_half,
                     Hs, obs_vals, owi, time_mask,
-                    r_inv_diagonal(self.R, obs_vals.shape[-1], sd),
-                    outer_idx=outer, aux=aux)
+                    Rinv, outer_idx=outer, aux=aux)
             v_total = v_total + dv
             chi_total = chi_total + dchi
         x_a = x_b + apply_B_half(v_total)
@@ -402,7 +384,7 @@ class Var4DOperatorWC(Var4DOperator):
         tlm_op = self._tlm_op_inputs(xa_traj[0])
         n_obs = obs_vals.shape[0]
         mask = (jnp.asarray(time_mask)[:, None] & jnp.asarray(loc_mask)
-                & jnp.isfinite(obs_vals))
+                & observed)
         zero_eta = jnp.zeros((T, D), dtype=x_b.dtype)
         xb_traj = forced_rollout(F, x_b, zero_eta, times=times, inputs=u)
         Hxb = jax.vmap(lambda i: Hs[i] @ xb_traj[owi[i]])(jnp.arange(n_obs))
@@ -416,7 +398,7 @@ class Var4DOperatorWC(Var4DOperator):
             deta = expand_eta(jax.vmap(self._apply_Q_half)(
                     z[nv:].reshape(chi_shape)), T)
             dxs = window_tlm_rollout_forced(tlm_op, xa_traj, dx0, deta,
-                                            aux=aux)
+                                            aux=aux, block=self._scan.block)
             return jax.vmap(lambda i: Hs[i] @ dxs[owi[i]])(jnp.arange(n_obs)) * mask
 
         eta_a = eta_seq(chi_total)
@@ -434,7 +416,7 @@ class Var4DOperatorWC(Var4DOperator):
         return res
 
     def _window_inputs(self, x_b0, obs_vals, obs_loc_indices, obs_loc_mask,
-                       obs_time_mask, obs_times, obs_error_sd, cur_time, u,
+                       obs_time_mask, obs_times, obs_error_sd, times, u,
                        o):
         """Compiled-window path, weak constraint: the forced window (as
         :meth:`_cycle_obsop`) with the model time and inputs threaded through
@@ -444,16 +426,15 @@ class Var4DOperatorWC(Var4DOperator):
         if self._apply_Q_half is None:
             return super()._window_inputs(
                     x_b0, obs_vals, obs_loc_indices, obs_loc_mask,
-                    obs_time_mask, obs_times, obs_error_sd, cur_time, u, o)
+                    obs_time_mask, obs_times, obs_error_sd, times, u, o)
         S = int(self.steps_per_window)
         T = S - 1
-        times = cur_time + jnp.arange(T) * self.delta_t
-        owi = jnp.argmin(jnp.abs(obs_times[:, None]
-                                 - (cur_time + self._model_timesteps)[None]),
-                         axis=1)
+        owi = self._obs_steps(obs_times)
         Hs = self._resolve_Hs_inputs(obs_vals, obs_loc_indices,
                                      obs_loc_mask, o)
-        R_inv_diag = r_inv_diagonal(self.R, obs_vals.shape[-1], obs_error_sd)
+        obs_vals, R_inv_diag = drop_missing(
+                obs_vals,
+                r_inv_diagonal(self.R, obs_vals.shape[-1], obs_error_sd))
         F = self._model_step_inputs()
         aux = (times, u)
         u0 = jax.tree_util.tree_map(lambda a: a[0], u)
@@ -465,7 +446,7 @@ class Var4DOperatorWC(Var4DOperator):
 
         def eta_seq(chi):
             rows = jax.vmap(self._apply_Q_half)(chi)
-            if _wu.OBS_IN_SCAN and rows.shape[0] == 1:  # a constant forcing enters each step as one row (forced_rollout), not broadcast to T rows
+            if self._scan.obs_in_scan and rows.shape[0] == 1:  # a constant forcing enters each step as one row (forced_rollout), not broadcast to T rows
                 return rows
             return expand_eta(rows, T)
 
