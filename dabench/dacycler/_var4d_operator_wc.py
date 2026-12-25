@@ -188,9 +188,9 @@ class Var4DOperatorWC(Var4DOperator):
                 tol=self.inner_tol, verbose=self.verbose,
                 verbose_tag=f"pcg-wc/outer{int(outer_idx)}")
         if self.health:
-            self._print_health(outer_idx, innovations, R_inv_diag,
-                               obs_time_mask, v_total, J_of(dz), b_rhs, info,
-                               chi_total=chi_total)
+            info["health"] = self._health_terms(
+                    innovations, R_inv_diag, obs_time_mask, v_total, J_of(dz),
+                    b_rhs, info, chi_total=chi_total)
         return dz[:D], dz[D:].reshape(chi_shape), info
 
     def _cycle_obsop(self,
@@ -258,6 +258,8 @@ class Var4DOperatorWC(Var4DOperator):
                     outer_idx=outer)
             v_total = v_total + dv
             chi_total = chi_total + dchi
+            if self.health:
+                jax.debug.callback(self._print_health, outer, info["health"], ordered=False)
 
         x_a = x_b0 + apply_B_half(v_total)
         xa_ds = self._array_to_dataset_like(x_a, xb0_xr)
@@ -338,7 +340,7 @@ class Var4DOperatorWC(Var4DOperator):
         for c in range(int(cycle)):
             args = self._window_args(setup, c, start_time, analysis_window,
                                      model_inputs, obs_inputs)
-            _, traj = window(x_b, *args)
+            _, traj = self._run_window(window, x_b, args)
             x_b = traj[-1]
         (obs_vals, loc_idx, loc_mask, time_mask, obs_times, sd, times, u,
          o) = self._window_args(setup, int(cycle), start_time,
@@ -371,10 +373,12 @@ class Var4DOperatorWC(Var4DOperator):
             apply_B_half = self._ensure_B_half(
                     x_l_traj[0],
                     lambda x, dx: tlm_op(x, dx, times[0], u0), outer)
-            dv, dchi, _ = self._innerloop_4d_wc(
+            dv, dchi, info = self._innerloop_4d_wc(
                     x_l_traj, v_total, chi_total, tlm_op, apply_B_half,
                     Hs, obs_vals, owi, time_mask,
                     Rinv, outer_idx=outer, aux=aux)
+            if self.health:
+                self._print_health(outer, info["health"])
             v_total = v_total + dv
             chi_total = chi_total + dchi
         x_a = x_b + apply_B_half(v_total)
@@ -443,6 +447,7 @@ class Var4DOperatorWC(Var4DOperator):
         chi_total = jnp.zeros((n_eta(self.eta_mode, T + 1), D),
                               dtype=x_b0.dtype)
         apply_B_half = None
+        health = []
 
         def eta_seq(chi):
             rows = jax.vmap(self._apply_Q_half)(chi)
@@ -465,13 +470,14 @@ class Var4DOperatorWC(Var4DOperator):
                     outer_idx=outer, aux=aux)
             v_total = v_total + dv
             chi_total = chi_total + dchi
+            health.append(info.get("health"))
         x_a = x_b0 + apply_B_half(v_total)
         if self.forecast_with_eta:
             traj = forced_rollout(F, x_a, eta_seq(chi_total), times=times,
                                   inputs=u)
         else:
             traj = model_rollout(F, x_a, times, u)
-        return x_a, traj
+        return (x_a, traj, health) if self.health else (x_a, traj)
 
     def _step_forecast(self,
                        xa: XarrayDatasetLike,

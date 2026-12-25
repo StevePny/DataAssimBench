@@ -5,6 +5,7 @@ import os
 from typing import Callable
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 
 
@@ -79,9 +80,12 @@ def auto_block(build: Callable, T: int, frac: float, chosen: Callable) -> Callab
 
     ``build(block)`` gives the window with that block as a NEW function object
     (jax.jit reuses the trace of a function it has seen); ``chosen(block)`` is
-    told the choice. The memory (arguments + outputs + temporaries, XLA memory
-    analysis) is measured at two blocks and fitted as a + c k; the predicted
-    block is then measured itself, and a shorter one taken if it does not fit.
+    told the choice. Compiling a window takes minutes, more than a longer block
+    saves in one window: the plain scan is measured first (arguments + outputs
+    + temporaries, XLA memory analysis) and used if it fits. Else two short
+    blocks are measured, the memory fitted as a + c k, the predicted block
+    measured itself, and a shorter one taken if it does not fit. The measured
+    program is the one that runs: nothing is compiled twice.
     No device limit (CPU): a plain scan. No block fits: MemoryError.
     """
     state = {}
@@ -90,8 +94,15 @@ def auto_block(build: Callable, T: int, frac: float, chosen: Callable) -> Callab
         jitted = jax.jit(build(None if k == T else k))
         program = jitted.lower(*args).compile()
         m = program.memory_analysis()
-        return jitted, (m.argument_size_in_bytes + m.output_size_in_bytes
-                        + m.temp_size_in_bytes)
+        shapes = jax.tree_util.tree_map(jnp.shape, args)
+
+        def run(*a):
+            same = jax.tree_util.tree_map(jnp.shape, a) == shapes
+            return (program if same else jitted)(*a)
+
+        run.lower = jitted.lower    # (report_memory)
+        return run, (m.argument_size_in_bytes + m.output_size_in_bytes
+                     + m.temp_size_in_bytes)
 
     def choose(args):
         limit = (jax.devices()[0].memory_stats() or {}).get("bytes_limit")
@@ -107,9 +118,17 @@ def auto_block(build: Callable, T: int, frac: float, chosen: Callable) -> Callab
                 seen[k] = compiled(args, k)
             return seen[k][1]
 
-        k1, k2 = (min(divs, key=lambda d: abs(d - x)) for x in (4, 24))
+        def use(k):
+            sizes = ", ".join(f"{seen[d][1] / 1e9:.2f} GB at {d}" for d in sorted(seen))
+            print(f"[tlm-block] auto: block {k} of {T} steps (measured {sizes}; limit {frac:.0%} of {limit / 1e9:.1f} GB)", flush=True)
+            chosen(None if k == T else k)
+            return seen[k][0]
+
+        if measure(T) <= room:
+            return use(T)
+        left = [d for d in divs if d < T] or [T]
+        k1, k2 = (min(left, key=lambda d: abs(d - x)) for x in (4, 24))
         a, b = (k1, measure(k1)), (k2, measure(k2))
-        left = list(divs)
         while left:
             c = (b[1] - a[1]) / max(b[0] - a[0], 1)
             fit = [d for d in left if seen.get(d, (0, a[1] + c * (d - a[0])))[1] <= room]
@@ -117,10 +136,7 @@ def auto_block(build: Callable, T: int, frac: float, chosen: Callable) -> Callab
                 break
             k = max(fit)
             if measure(k) <= room:
-                sizes = ", ".join(f"{seen[d][1] / 1e9:.2f} GB at {d}" for d in sorted(seen))
-                print(f"[tlm-block] auto: block {k} of {T} steps (measured {sizes}; limit {frac:.0%} of {limit / 1e9:.1f} GB)", flush=True)
-                chosen(None if k == T else k)
-                return seen[k][0]
+                return use(k)
             left = [d for d in left if d < k]
             if k > a[0]:
                 b = (k, seen[k][1])    # the line through the shortest block and the one that did not fit

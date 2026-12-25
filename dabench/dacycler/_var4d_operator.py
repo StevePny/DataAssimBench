@@ -389,9 +389,9 @@ class Var4DOperator(dacycler.DACycler):
                     outer=outer_idx, J0=J0, Js=J_star,
                     r=J_star / jnp.where(J0 > 0, J0, jnp.ones_like(J0)))
         if self.health:
-            self._print_health(outer_idx, innovations, R_inv_diag,
-                               obs_time_mask, v_total, J_of_dv(delta_v),
-                               b_rhs, info)
+            info["health"] = self._health_terms(
+                    innovations, R_inv_diag, obs_time_mask, v_total,
+                    J_of_dv(delta_v), b_rhs, info)
         return delta_v, info
 
     def _damping(self, grad_J, z0, outer_idx):
@@ -428,39 +428,45 @@ class Var4DOperator(dacycler.DACycler):
                             "lambda_eff={le:.3e}", o=outer_idx, r=rho_S, le=lm)
         return lm
 
-    def _print_health(self, outer_idx, innovations, R_inv_diag, obs_time_mask,
-                      v_total, J_inner, b_rhs, info, chi_total=None):
-        """The ``health`` lines of one outer loop: the nonlinear cost at its
-        iterate, the quadratic model's value ``J_inner`` after the inner solve,
-        and Jo by observation type (``obs_groups``)."""
-        o = int(outer_idx)
+    def _health_terms(self, innovations, R_inv_diag, obs_time_mask, v_total,
+                      J_inner, b_rhs, info, chi_total=None) -> dict:
+        """The numbers of the ``health`` lines of one outer loop: the nonlinear
+        cost at its iterate, the quadratic model's value ``J_inner`` after the
+        inner solve, and Jo by observation type (``obs_groups``)."""
         w = jnp.broadcast_to(R_inv_diag, innovations.shape)
         act = obs_time_mask[:, None] & (w > 0) & (innovations != 0)  # dense observation vectors: unobserved elements carry a zero innovation, they are not observations
         jo = jnp.where(act, 0.5 * w * innovations * innovations, 0.0)
-        J_o, n_o = jnp.sum(jo), jnp.sum(act)
-        J_b = 0.5 * jnp.sum(v_total * v_total)
-        J_q = 0.0 if chi_total is None else 0.5 * jnp.sum(chi_total * chi_total)
-        J0 = J_b + J_q + J_o
-        line = ("[4dvar-health] outer {o}: J {J:.4e} = Jb {Jb:.3e} + "
-                + ("" if chi_total is None else "Jq {Jq:.3e} + ")
-                + "Jo {Jo:.3e} (2Jo/p {chi:.3f}, p {p}) | after inner: "
-                "J {J1:.4e} (ratio {r:.3f}) | |grad| {g:.3e} | "
-                "PCG {n} it, converged {c}")
-        vals = dict(o=o, J=J0, Jb=J_b, Jo=J_o,
-                    chi=2 * J_o / jnp.maximum(n_o, 1), p=n_o, J1=J_inner,
-                    r=J_inner / jnp.where(J0 > 0, J0, 1.0),
-                    g=jnp.linalg.norm(b_rhs), n=info["n_iter"],
-                    c=info["converged"],
-                    **({} if chi_total is None else dict(Jq=J_q)))
-        if self.obs_groups:   # in the same print: two prints may come out in either order
-            parts = []
-            for k, (nm, a0, a1) in enumerate(self.obs_groups):
-                vals[f"j{k}"] = jnp.sum(jo[:, a0:a1])
-                vals[f"n{k}"] = jnp.sum(act[:, a0:a1])
-                parts.append(f"{nm} {{j{k}:.3e}} (p {{n{k}}})")
-            line += ("\n[4dvar-health] outer {o}: Jo by type: "
-                     + ", ".join(parts))
-        jax.debug.print(line, **vals)
+        out = dict(Jb=0.5 * jnp.sum(v_total * v_total), Jo=jnp.sum(jo),
+                   p=jnp.sum(act), J1=J_inner, g=jnp.linalg.norm(b_rhs),
+                   n=info["n_iter"], c=info["converged"],
+                   by_type=[(jnp.sum(jo[:, a:b]), jnp.sum(act[:, a:b]))
+                            for _, a, b in self.obs_groups])
+        if chi_total is not None:
+            out["Jq"] = 0.5 * jnp.sum(chi_total * chi_total)
+        return out
+
+    def _print_health(self, outer, h) -> None:
+        """The ``health`` lines from the (host) values of :meth:`_health_terms`."""
+        h = jax.tree_util.tree_map(lambda a: np.asarray(a).item(), h)
+        J = h["Jb"] + h.get("Jq", 0.0) + h["Jo"]
+        jq = f"Jq {h['Jq']:.3e} + " if "Jq" in h else ""
+        print(f"[4dvar-health] outer {int(outer)}: J {J:.4e} = Jb {h['Jb']:.3e} + {jq}"
+              f"Jo {h['Jo']:.3e} (2Jo/p {2 * h['Jo'] / max(h['p'], 1):.3f}, p {h['p']}) | "
+              f"after inner: J {h['J1']:.4e} (ratio {h['J1'] / (J if J > 0 else 1.0):.3f}) | "
+              f"|grad| {h['g']:.3e} | PCG {h['n']} it, converged {h['c']}", flush=True)
+        if self.obs_groups:
+            print(f"[4dvar-health] outer {int(outer)}: Jo by type: "
+                  + ", ".join(f"{nm} {jo:.3e} (p {n})" for (nm, _, _), (jo, n)
+                              in zip(self.obs_groups, h["by_type"])), flush=True)
+
+    def _run_window(self, window, x_b, args) -> tuple[jax.Array, jax.Array]:
+        """``(x_a, trajectory)`` of the compiled window; its health values
+        (a third output) are printed here: a print from inside the program
+        would keep JAX from storing it in the persistent compilation cache."""
+        x_a, traj, *health = window(x_b, *args)
+        for outer, h in enumerate(health[0] if health else ()):
+            self._print_health(outer, h)
+        return x_a, traj
 
     def _ensure_B_half(self,
                        x_linear: ArrayLike,
@@ -580,6 +586,8 @@ class Var4DOperator(dacycler.DACycler):
                     outer_idx=outer)
             v_total = v_total + delta_v
             last_info = info
+            if self.health:
+                jax.debug.callback(self._print_health, outer, info["health"], ordered=False)
 
         # Convergence guard (behaviour-neutral): warn once per window when
         # the final inner solve did not reach inner_tol, so an under-
@@ -738,7 +746,8 @@ class Var4DOperator(dacycler.DACycler):
     def _window_inputs(self, x_b0, obs_vals, obs_loc_indices, obs_loc_mask,
                        obs_time_mask, obs_times, obs_error_sd, times, u,
                        o):
-        """One window on flat arrays: ``(x_a, trajectory (S, D))``, the
+        """One window on flat arrays: ``(x_a, trajectory (S, D))`` (and with
+        ``health`` its values per outer loop, see :meth:`_run_window`), the
         trajectory being the forecast from ``x_a`` over the window (its last
         frame is the next background).  Strong constraint; see
         :class:`Var4DOperatorWC` for the forced version."""
@@ -759,6 +768,7 @@ class Var4DOperator(dacycler.DACycler):
         u0 = jax.tree_util.tree_map(lambda a: a[0], u)
         v_total = jnp.zeros_like(x_b0)
         apply_B_half = None
+        health = []
         for outer in range(self.n_outer_loops):
             x_l = (x_b0 if apply_B_half is None
                    else x_b0 + apply_B_half(v_total))
@@ -775,8 +785,10 @@ class Var4DOperator(dacycler.DACycler):
                     x_b_traj, v_total, tlm_op, apply_B_half, Hs_k, y_k,
                     owi, obs_time_mask, R_inv_diag, outer_idx=outer, aux=aux)
             v_total = v_total + delta_v
+            health.append(info.get("health"))
         x_a = x_b0 + apply_B_half(v_total)
-        return x_a, model_rollout(F, x_a, times, u)
+        out = x_a, model_rollout(F, x_a, times, u)
+        return out + (health,) if self.health else out
 
     def _linearised_h(self, x_obs, obs_vals, obs_loc_mask):
         """Nonlinear ``h`` about the trajectory at the observation times
@@ -823,13 +835,14 @@ class Var4DOperator(dacycler.DACycler):
         for c in range(int(cycle)):
             args = self._window_args(setup, c, start_time, analysis_window,
                                      model_inputs, obs_inputs)
-            _, traj = window(x_b, *args)
+            _, traj = self._run_window(window, x_b, args)
             x_b = traj[-1]
         (obs_vals, loc_idx, loc_mask, time_mask, obs_times, sd, times, u,
          o) = self._window_args(setup, int(cycle), start_time,
                                 analysis_window, model_inputs, obs_inputs)
-        x_a, _ = window(x_b, obs_vals, loc_idx, loc_mask, time_mask,
-                        obs_times, sd, times, u, o)
+        x_a, _ = self._run_window(
+                window, x_b, (obs_vals, loc_idx, loc_mask, time_mask,
+                              obs_times, sd, times, u, o))
         S = int(self.steps_per_window)
         owi = self._obs_steps(obs_times)
         Hs = self._resolve_Hs_inputs(obs_vals, loc_idx, loc_mask, o)
@@ -1009,7 +1022,7 @@ class Var4DOperator(dacycler.DACycler):
         for c in range(int(n_cycles)):
             args = self._window_args(setup, c, start_time, analysis_window,
                                      model_inputs, obs_inputs)
-            x_a, traj = window(x_b, *args)
+            x_a, traj = self._run_window(window, x_b, args)
             trajs.append(traj)
             x_b = traj[-1]
 

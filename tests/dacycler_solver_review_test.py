@@ -64,8 +64,11 @@ def test_1_in_scan_too_many_times_per_step_stops_and_padding_does_not_count(cls)
 
 
 class _Program:
-    def __init__(self, size):
-        self.size = size
+    def __init__(self, size, fn):
+        self.size, self.fn = size, fn
+
+    def __call__(self, *a):
+        return self.fn(*a)
 
     def memory_analysis(self):
         return type("M", (), dict(argument_size_in_bytes=0, output_size_in_bytes=0, temp_size_in_bytes=self.size))
@@ -74,7 +77,7 @@ class _Program:
 @pytest.mark.parametrize("sizes,limit,want", [({4: 40, 24: 60, 168: 200}, 1000, None), ({4: 40, 24: 60, 168: 204}, 100, 56), ({4: 40, 24: 60, 56: 130, 28: 90}, 100, 28)])
 def test_2_auto_block_measures_and_runs_the_block_it_chooses(monkeypatch, sizes, limit, want):
     """Every block is a function of its own; a block that does not fit although the fit said so is not used."""
-    built, choice = [], []
+    built, choice, compiled = [], [], []
 
     def build(block):
         def window(x):
@@ -92,7 +95,8 @@ def test_2_auto_block_measures_and_runs_the_block_it_chooses(monkeypatch, sizes,
             def lower(self, *a):
                 j.lower(*a)
                 b = built[-1]
-                return type("L", (), dict(compile=lambda self: _Program(size(b or 168))))()
+                compiled.append(b)
+                return type("L", (), dict(compile=lambda self: _Program(size(b or 168), j)))()
 
             def __call__(self, *a):
                 return j(*a)
@@ -101,7 +105,9 @@ def test_2_auto_block_measures_and_runs_the_block_it_chooses(monkeypatch, sizes,
     monkeypatch.setattr("dabench.dacycler._var4d_window_memory.jax.jit", jit)
     monkeypatch.setattr(type(jax.devices()[0]), "memory_stats", lambda self: {"bytes_limit": limit}, raising=False)
     auto_block(build, 168, 1.0, choice.append)(jnp.zeros(2))
-    assert choice == [want] and {4, 24} <= set(built) and want in built
+    assert choice == [want] and want in built
+    assert len(compiled) == len(set(compiled)) and compiled[0] is None   # the plain window first, nothing twice
+    assert want is not None or compiled == [None]
 
 
 def test_2_the_window_is_traced_with_each_block(monkeypatch):
@@ -318,3 +324,15 @@ def test_scan_options_belong_to_one_solver():
             old(1)
     with pytest.raises(ValueError, match="window_memory_frac"):
         cycler(OP, tlm_checkpoint_block="auto")
+
+
+@pytest.mark.parametrize("cls,kw", [(OP, {}), (WC, {})])
+def test_health_does_not_keep_the_window_out_of_the_compilation_cache(cls, kw):
+    """No host callback in the window's program: JAX stores only programs without one."""
+    dc = cycler(cls, health=True, obs_groups=[("a", 0, 6)], **kw)
+    seen = []
+    real = dc._window_inputs
+    dc._window_inputs = lambda *a: (seen.append(a), real(*a))[1]
+    run(dc, times=WINDOW)
+    text = jax.jit(real).lower(*[jax.tree_util.tree_map(lambda x: jnp.zeros(x.shape, x.dtype), a) for a in seen[0]]).as_text()
+    assert "callback" not in text
