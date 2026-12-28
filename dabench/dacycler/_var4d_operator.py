@@ -143,6 +143,17 @@ class Var4DOperator(dacycler.DACycler):
         health: One line per outer loop with the cost terms, the inner solve
             and the gradient norm; with ``obs_groups`` a second line with Jo
             by observation type.
+        outer_states: Compiled window, strong constraint: keep the start state
+            and the REAL (nonlinear) cost of the background and of every outer
+            loop in :attr:`outer_loops` (one dict per cycle), and print the
+            real cost after the last loop, which the ``health`` lines leave
+            out (their "after inner" is the quadratic model's value). A loop
+            that ends with a higher real cost than an earlier one, or a
+            non-finite one, prints an ALARM line. The analysis is unchanged.
+        keep_outer: ``"last"`` (default): the analysis is the last loop's;
+            ``"lowest_cost"``: that of the loop with the lowest real cost (the
+            background counts as loop 0); a loop other than the last is named
+            in the ALARM line. Needs ``outer_states``.
         tlm_checkpoint_block: Checkpoint the tangent-linear scan in blocks of
             this many steps (None: plain scan; see
             :class:`~dabench.dacycler._var4d_operator_utils.ScanOptions`).
@@ -189,6 +200,8 @@ class Var4DOperator(dacycler.DACycler):
                  verbose: bool = False,
                  health: bool = False,
                  obs_groups=None,
+                 outer_states: bool = False,
+                 keep_outer: str = "last",
                  tlm_checkpoint_block: int | str | None = None,
                  window_memory_frac: float | None = None,
                  obs_in_scan: bool = False,
@@ -235,6 +248,13 @@ class Var4DOperator(dacycler.DACycler):
         self.health = bool(health)
         # (name, first, stop) column ranges of the observation vector: with health, Jo and the observation count of each group on a second line
         self.obs_groups = tuple((str(n), int(a), int(b)) for n, a, b in (obs_groups or ()))
+        if keep_outer not in ("last", "lowest_cost"):
+            raise ValueError(f"keep_outer {keep_outer!r}: 'last' or 'lowest_cost'")
+        if keep_outer != "last" and not outer_states:
+            raise ValueError("keep_outer='lowest_cost' needs outer_states=True")
+        self.outer_states = bool(outer_states)
+        self.keep_outer = keep_outer
+        self.outer_loops = []           # with outer_states: one dict per cycle of the last cycle() call
 
         if R is not None and np.ndim(R) == 2:
             check_uncorrelated(R)
@@ -462,11 +482,49 @@ class Var4DOperator(dacycler.DACycler):
     def _run_window(self, window, x_b, args) -> tuple[jax.Array, jax.Array]:
         """``(x_a, trajectory)`` of the compiled window; its health values
         (a third output) are printed here: a print from inside the program
-        would keep JAX from storing it in the persistent compilation cache."""
-        x_a, traj, *health = window(x_b, *args)
-        for outer, h in enumerate(health[0] if health else ()):
+        would keep JAX from storing it in the persistent compilation cache.
+        With ``outer_states`` a fourth output goes to ``self.outer_loops``."""
+        x_a, traj, *more = window(x_b, *args)
+        for outer, h in enumerate(more[0] if more else ()):
             self._print_health(outer, h)
+        if len(more) > 1:
+            o = {k: np.asarray(v) for k, v in more[1].items()}
+            o["kept"] = int(o["kept"])
+            self.outer_loops.append(o)
+            self._print_outer_costs(o)
         return x_a, traj
+
+    def _print_outer_costs(self, o) -> None:
+        """The real cost after every outer loop, and an ALARM for a loop that
+        raised it or for an analysis that is not the last loop's."""
+        J, last = o["Jb"] + o["Jo"], len(o["Jo"]) - 1
+        print("[4dvar-outer] real cost: background " + f"{J[0]:.4e}"
+              + "".join(f", after loop {k} {J[k]:.4e}" for k in range(1, last + 1))
+              + f" | last: Jb {o['Jb'][last]:.3e} + Jo {o['Jo'][last]:.3e}"
+              f" | analysis from loop {o['kept']}", flush=True)
+        for k in range(1, last + 1):
+            if not J[k] <= J[k - 1]:        # also a NaN
+                print(f"[4dvar-outer] ALARM: outer loop {k} raised the real "
+                      f"cost ({J[k - 1]:.4e} -> {J[k]:.4e}): its inner solve "
+                      "failed or its step left the linear range", flush=True)
+        if o["kept"] != last:
+            print(f"[4dvar-outer] ALARM: the analysis is that of loop "
+                  f"{o['kept']}, not of the last loop {last} "
+                  "(keep_outer='lowest_cost')", flush=True)
+
+    def _supports_outer_states(self) -> bool:
+        """Whether this cycler's compiled window has the outer loops of
+        :meth:`Var4DOperator._window_inputs`."""
+        return type(self)._window_inputs is Var4DOperator._window_inputs
+
+    def _real_cost(self, traj, v, Hs, obs_vals, owi, obs_time_mask,
+                   R_inv_diag) -> tuple[jax.Array, jax.Array]:
+        """``(Jb, Jo)`` of the nonlinear trajectory ``traj`` from the start
+        state with control ``v``: the terms of the ``health`` line."""
+        d = jax.vmap(lambda i: obs_vals[i] - Hs[i] @ traj[owi[i]])(
+                jnp.arange(Hs.shape[0]))
+        w = jnp.broadcast_to(R_inv_diag, d.shape) * obs_time_mask[:, None]
+        return 0.5 * jnp.sum(v * v), 0.5 * jnp.sum(w * d * d)
 
     def _ensure_B_half(self,
                        x_linear: ArrayLike,
@@ -539,6 +597,10 @@ class Var4DOperator(dacycler.DACycler):
                         self.H, obs_values.shape[0], obs_loc_mask,
                         self._obs_vector.stationary_observers)
 
+        if self.outer_states:
+            raise NotImplementedError(
+                "outer_states needs the compiled-window path "
+                "(cycle(compile_once=True))")
         if self._auto_frac:
             raise NotImplementedError(
                 "tlm_checkpoint_block='auto' needs the compiled-window path "
@@ -768,7 +830,18 @@ class Var4DOperator(dacycler.DACycler):
         u0 = jax.tree_util.tree_map(lambda a: a[0], u)
         v_total = jnp.zeros_like(x_b0)
         apply_B_half = None
-        health = []
+        health, states, costs = [], [], []
+
+        def linear_h(traj):
+            if not nonlinear_h:
+                return Hs, obs_vals
+            return self._linearised_h(traj[owi], obs_vals, obs_loc_mask)
+
+        def record(x, traj, H_k, y_k):
+            states.append(x)
+            costs.append(self._real_cost(traj, v_total, H_k, y_k, owi,
+                                         obs_time_mask, R_inv_diag))
+
         for outer in range(self.n_outer_loops):
             x_l = (x_b0 if apply_B_half is None
                    else x_b0 + apply_B_half(v_total))
@@ -777,18 +850,33 @@ class Var4DOperator(dacycler.DACycler):
             apply_B_half = self._ensure_B_half(
                     x_b_traj[0],
                     lambda x, dx: tlm_op(x, dx, times[0], u0), outer)
-            Hs_k, y_k = Hs, obs_vals
-            if nonlinear_h:
-                Hs_k, y_k = self._linearised_h(x_b_traj[owi], obs_vals,
-                                               obs_loc_mask)
+            Hs_k, y_k = linear_h(x_b_traj)
+            if self.outer_states:
+                record(x_l, x_b_traj, Hs_k, y_k)
             delta_v, info = self._innerloop_4d(
                     x_b_traj, v_total, tlm_op, apply_B_half, Hs_k, y_k,
                     owi, obs_time_mask, R_inv_diag, outer_idx=outer, aux=aux)
             v_total = v_total + delta_v
             health.append(info.get("health"))
         x_a = x_b0 + apply_B_half(v_total)
-        out = x_a, model_rollout(F, x_a, times, u)
-        return out + (health,) if self.health else out
+        traj = model_rollout(F, x_a, times, u)
+        if not self.outer_states:
+            return (x_a, traj, health) if self.health else (x_a, traj)
+        record(x_a, traj, *linear_h(traj))
+        x_all = jnp.stack(states)
+        Jb, Jo = (jnp.stack(c) for c in zip(*costs))
+        kept = jnp.asarray(self.n_outer_loops)
+        if self.keep_outer == "lowest_cost":
+            J = Jb + Jo
+            J = jnp.where(jnp.isfinite(J), J, jnp.inf)
+            # the last of equal costs: a converged solve keeps its last loop
+            kept = J.shape[0] - 1 - jnp.argmin(J[::-1])
+            x_a, traj = jax.lax.cond(
+                    kept == self.n_outer_loops, lambda: (x_a, traj),
+                    lambda: (x_all[kept],
+                             model_rollout(F, x_all[kept], times, u)))
+        return (x_a, traj, health if self.health else [],
+                dict(x=x_all, Jb=Jb, Jo=Jo, kept=kept))
 
     def _linearised_h(self, x_obs, obs_vals, obs_loc_mask):
         """Nonlinear ``h`` about the trajectory at the observation times
@@ -876,6 +964,10 @@ class Var4DOperator(dacycler.DACycler):
     def _compiled_window(self) -> Callable:
         """The jitted window, rebuilt only if the window configuration
         changes (the per-cycle data are its arguments)."""
+        if self.outer_states and not self._supports_outer_states():
+            raise NotImplementedError(
+                f"outer_states: not for {type(self).__name__} as configured "
+                "(strong constraint of Var4DOperator only)")
         key = (int(self.steps_per_window), float(self.delta_t),
                bool(self._obs_vector.stationary_observers))
         if getattr(self, "_window_key", None) != key:
@@ -1012,6 +1104,7 @@ class Var4DOperator(dacycler.DACycler):
         self._check_B_compiled()
         self._return_metrics = False
         self.metrics = None
+        self.outer_loops = []
         setup = self._compiled_setup(
             input_state, start_time, obs_vector, n_cycles, obs_error_sd,
             analysis_window, analysis_time_in_window, model_inputs,

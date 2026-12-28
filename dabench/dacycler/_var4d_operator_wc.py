@@ -212,6 +212,9 @@ class Var4DOperatorWC(Var4DOperator):
                     obs_loc_mask, H=H, h=h, R=R, B=B,
                     obs_window_indices=obs_window_indices)
 
+        if self.outer_states:
+            raise NotImplementedError(
+                "outer_states: strong constraint only (Q_half is set)")
         if self._auto_frac:
             raise NotImplementedError(
                 "tlm_checkpoint_block='auto' needs the compiled-window path "
@@ -418,6 +421,11 @@ class Var4DOperatorWC(Var4DOperator):
         res.update(total_linear=jnp.vdot(gx, x_a - x_b) + jnp.vdot(ge, eta_a),
                    x_a=x_a, x_b=x_b, eta_seq=eta_a, z_a=z_a)
         return res
+
+    def _supports_outer_states(self) -> bool:
+        """Without ``Q_half`` the window is the strong-constraint one."""
+        return (self._apply_Q_half is None
+                and type(self)._window_inputs is Var4DOperatorWC._window_inputs)
 
     def _window_inputs(self, x_b0, obs_vals, obs_loc_indices, obs_loc_mask,
                        obs_time_mask, obs_times, obs_error_sd, times, u,
